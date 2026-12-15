@@ -7,10 +7,10 @@
 //! with [`plural`].
 
 use eframe::egui;
-use std::path::PathBuf;
 
 /// The interface languages. Adding one means a variant here, a table below and, for a script the
-/// built-in fonts do not cover, an entry in [`CJK_FONTS`].
+/// built-in fonts do not cover, an entry in [`CJK_FONTS`] (or a list of its own, if the script is
+/// not a CJK one).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Lang {
     #[default]
@@ -45,7 +45,9 @@ impl Lang {
         }
     }
 
-    /// Whether the text needs glyphs the built-in fonts lack, so a system font has to be loaded.
+    /// Whether the interface text needs glyphs the built-in fonts lack. A CJK font is loaded
+    /// anyway (file names are the user's, not the interface's), so `false` only means the warning
+    /// about missing glyphs applies if this language is chosen.
     pub fn needs_cjk(self) -> bool {
         matches!(self, Lang::ZhHans)
     }
@@ -597,11 +599,12 @@ pub fn plural(template: &str, n: usize) -> &str {
 /// there when it is not, and the CJK fonts common on macOS and Linux.
 #[cfg(windows)]
 const CJK_FONTS: &[&str] = &[
-    "C:/Windows/Fonts/msyh.ttc",
-    "C:/Windows/Fonts/msyhl.ttc",
-    "C:/Windows/Fonts/simhei.ttf",
-    "C:/Windows/Fonts/Deng.ttf",
-    "C:/Windows/Fonts/simsun.ttc",
+    "msyh.ttc",
+    "msyh.ttf",
+    "msyhl.ttc",
+    "simhei.ttf",
+    "Deng.ttf",
+    "simsun.ttc",
 ];
 
 #[cfg(target_os = "macos")]
@@ -620,26 +623,99 @@ const CJK_FONTS: &[&str] = &[
     "/usr/share/fonts/truetype/arphic/uming.ttc",
 ];
 
-/// Installs the system font that draws `lang`, if the built-in fonts cannot. Returns whether the
-/// text has its glyphs: `false` means no such font was found, and the caller says so.
+/// The interface font the desktop itself uses, best first. Anything drawn with it matches the
+/// window chrome around it; the bundled font stays behind it for a machine without one.
+#[cfg(windows)]
+const UI_FONTS: &[&str] = &["segoeui.ttf", "SegUIVar.ttf", "tahoma.ttf", "arial.ttf"];
+
+#[cfg(target_os = "macos")]
+const UI_FONTS: &[&str] = &[
+    "/System/Library/Fonts/SFNS.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "/Library/Fonts/Arial.ttf",
+];
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+const UI_FONTS: &[&str] = &[
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+];
+
+/// The monospaced font for sizes, dates and code, best first.
+#[cfg(windows)]
+const MONO_FONTS: &[&str] = &["consola.ttf", "CascadiaMono.ttf", "lucon.ttf"];
+
+#[cfg(target_os = "macos")]
+const MONO_FONTS: &[&str] = &[
+    "/System/Library/Fonts/SFNSMono.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+    "/System/Library/Fonts/Monaco.ttf",
+];
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+const MONO_FONTS: &[&str] = &[
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+];
+
+/// Installs the fonts the interface is drawn with: the desktop's own UI and monospaced faces, and
+/// a font with CJK glyphs. Returns whether Chinese text has its glyphs; `false` means no such font
+/// was found, and Settings says so.
+///
+/// The CJK font is loaded whatever the interface language is: the results are the *user's* file
+/// names, and a Chinese name in an English window has to draw like any other.
 pub fn install_fonts(ctx: &egui::Context, lang: Lang) -> bool {
-    if !lang.needs_cjk() {
-        return true;
-    }
-    let Some((path, bytes)) = load_font() else { return false };
     let mut fonts = egui::FontDefinitions::default();
-    // Behind the built-in fonts, so Latin text keeps the look it has and Chinese finds a glyph here.
-    let name = path.to_string_lossy().into_owned();
-    fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().push(name.clone());
+    let mut load = |family: egui::FontFamily, candidates: &[String], front: bool| -> Option<String> {
+        let (path, bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok().map(|b| (path.clone(), b)))?;
+        let name = path.clone();
+        fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        let order = fonts.families.entry(family).or_default();
+        if front {
+            order.insert(0, name.clone());
+        } else {
+            order.push(name.clone());
+        }
+        Some(name)
+    };
+    load(egui::FontFamily::Proportional, &font_paths(UI_FONTS), true);
+    load(egui::FontFamily::Monospace, &font_paths(MONO_FONTS), true);
+    // Behind the built-in fonts, so Latin text keeps its shape and Chinese finds a glyph here.
+    let cjk = load(egui::FontFamily::Proportional, &font_paths(CJK_FONTS), false);
+    if cjk.is_some() {
+        load(egui::FontFamily::Monospace, &font_paths(CJK_FONTS), false);
     }
     ctx.set_fonts(fonts);
-    true
+    cjk.is_some() || !lang.needs_cjk()
 }
 
-fn load_font() -> Option<(PathBuf, Vec<u8>)> {
-    CJK_FONTS.iter().map(PathBuf::from).find_map(|path| std::fs::read(&path).ok().map(|bytes| (path, bytes)))
+/// The font files of `names` that this machine could have: the system font directory holds the
+/// bare file names, and the others are absolute paths.
+fn font_paths(names: &[&str]) -> Vec<String> {
+    let dir = font_dir();
+    names
+        .iter()
+        .map(|name| {
+            if name.contains('/') {
+                name.to_string()
+            } else {
+                format!("{dir}/{name}")
+            }
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn font_dir() -> String {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:/Windows".into());
+    format!("{}/Fonts", windir.replace('\\', "/"))
+}
+
+#[cfg(not(windows))]
+fn font_dir() -> String {
+    "/usr/share/fonts".to_string()
 }
 
 #[cfg(test)]

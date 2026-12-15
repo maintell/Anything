@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- File names in Chinese, Japanese or Korean drew as boxes whenever the interface language was not
+  Chinese: the system font holding those glyphs was only loaded when the interface text itself
+  needed it, and the results are the user's file names, not the interface's. A CJK font is loaded
+  whatever the language is now.
+- Latin text, sizes and dates are drawn with the system's own fonts (Segoe UI and Consolas on
+  Windows, SF and Menlo on macOS, Noto Sans and DejaVu Sans Mono on Linux) instead of the fonts
+  bundled with the toolkit, which look nothing like the rest of the desktop. The bundled fonts stay
+  as the fallback for a machine without them.
+
 ### Changed
 
 - A full index build writes with two threads and 64 MB each instead of one thread with 15 MB, and it
