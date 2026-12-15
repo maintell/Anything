@@ -13,6 +13,7 @@ mod preview;
 mod quick_bar;
 mod search;
 mod tantivy_engine;
+mod theme;
 mod util;
 mod walk;
 
@@ -45,6 +46,8 @@ fn main() -> eframe::Result {
         "Anything",
         options,
         Box::new(|cc| {
+            // Before the first frame: the palette, the type scale and the spacing of both themes.
+            theme::apply(&cc.egui_ctx);
             #[cfg(windows)]
             set_taskbar_icon(cc);
             Ok(Box::new(app::AnythingApp::new(cc)))

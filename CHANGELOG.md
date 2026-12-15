@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
 ### Fixed
 
 - File names in Chinese, Japanese or Korean drew as boxes whenever the interface language was not
@@ -19,6 +21,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A new look, built from one palette per theme instead of the toolkit's defaults: light on a light
+  Windows and dark on a dark one, a hairline and a surface where the toolkit drew a box, one accent
+  colour (Anything's orange) for what is selected, a search field that takes a focus ring, 30 px
+  result rows that are told apart by the pointer rather than by zebra stripes, sizes and dates in
+  tabular figures, and a preview pane with a title, an accent **Open** button and its content on a
+  surface of its own. Folders and files are drawn rather than typed, so they no longer depend on
+  which glyphs a font happens to carry. The window is explicitly the system's theme, so an older
+  run cannot pin it to one.
 - A full index build writes with two threads and 64 MB each instead of one thread with 15 MB, and it
   no longer merges the segments it has just written. On a million files the build drops from
   325-452 s to 23 s at a 295 MiB peak, and the index it leaves behind is unchanged (~335 MiB on

@@ -41,13 +41,22 @@ indexing, the quick search bar, the notification area icon and Properties are no
   Hidden and system items are shown dimmed.
 - **Preview pane** (F2) — shows the selected item: text files with an editor, images, a hex dump
   for binary files, or a folder's contents. Drag its left edge to resize it.
-- **Status bar** — number of results, search time, and one indicator per drive:
-  `…` waiting, `45%` reading the MFT, `1,234,567` entries found by a folder scan so far,
-  `✔` ready, `⟳` refreshing in the background, `✖` failed (hover for details). The hover text
-  also says how many items a folder scan could not read, how many linked folders (junctions,
-  symbolic links, drives mounted into a folder) it listed without entering, and whether the
-  index could not be cached. The contents of a drive mounted into a folder are only indexed when
-  it also has a drive letter.
+- **Status bar** — number of results, search time, and one indicator per drive, a dot that says
+  what the drive is doing: grey `waiting`, the accent colour `reading the MFT` (`45%`) or
+  `scanning folders` (`1,234,567` so far) or refreshing in the background, green ready, red failed.
+  Hover a drive for details: how many items a folder scan could not read, how many linked folders
+  (junctions, symbolic links, drives mounted into a folder) it listed without entering, and
+  whether the index could not be cached. The contents of a drive mounted into a folder are only
+  indexed when it also has a drive letter.
+
+## Appearance
+
+Anything follows Windows: it is light on a light Windows and dark on a dark one, and switches when
+the system does. Text is drawn with the system's own interface and monospaced fonts (Segoe UI and
+Consolas on Windows, the equivalents on macOS and Linux), with a font for Chinese, Japanese and
+Korean names behind them, so a file name in any of those scripts draws in any interface language.
+Folders are drawn with the accent colour and files in neutral grey, in the palette's own colours
+rather than as font glyphs.
 
 ## Quick search bar
 

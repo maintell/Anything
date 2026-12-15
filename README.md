@@ -53,6 +53,8 @@ Anything is one of the open-source desktop apps from [Pierruno](https://pierruno
 - **English and Simplified Chinese.** The interface, the quick search bar and the notification area
   menu follow Windows on first start, and switch under **File → Language** or in Settings.
   `ANYTHING_LANG=en` or `ANYTHING_LANG=zh-Hans` overrides the choice for one run.
+- **Light and dark, like the rest of Windows.** The window follows the system theme and draws with
+  the system's own fonts, in one accent colour for what is selected.
 
 ## Platforms
 

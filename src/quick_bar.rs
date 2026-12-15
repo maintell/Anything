@@ -10,9 +10,10 @@ use crate::hotkey::{self, BarRequest, BarSignals};
 use crate::i18n::{self, Lang, Strings};
 use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, Index, VolumeIndex};
 use crate::search::{Hit, SearchOptions, Searcher, Sort};
+use crate::theme::{self, Palette};
 use crate::util::{group_digits, win32_alias};
 use crossbeam_channel::Sender;
-use eframe::egui::{self, Align2, FontId, Key, Modifiers, RichText};
+use eframe::egui::{self, Align2, CornerRadius, FontId, Key, Modifiers, RichText, Vec2};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -192,6 +193,10 @@ pub struct QuickBar {
     last_height: f32,
     /// Follows the main window's language, set from there when it changes.
     lang: Lang,
+    /// Whether the window is in the dark theme. The bar's own window reports the system theme
+    /// separately from the main window's, and the two disagreeing looks like a bug, so the main
+    /// window's answer is the one the bar draws with.
+    dark: bool,
 }
 
 impl QuickBar {
@@ -228,7 +233,13 @@ impl QuickBar {
             shell_errors,
             last_height: height(0, false),
             lang,
+            dark: false,
         }
+    }
+
+    /// The main window's theme, so the bar follows it rather than the theme its own window reports.
+    pub fn set_dark(&mut self, dark: bool) {
+        self.dark = dark;
     }
 
     /// The main window switched language; the bar shows its text from the next frame on.
@@ -404,30 +415,32 @@ impl QuickBar {
         if resp.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
             self.selected = i;
         }
-        let visuals = ui.visuals();
-        if self.selected == i {
-            ui.painter().rect_filled(rect, 4.0, visuals.selection.bg_fill);
-        }
-        let (strong, weak) = if self.selected == i {
-            (visuals.selection.stroke.color, visuals.selection.stroke.color.gamma_multiply(0.75))
-        } else {
-            (visuals.strong_text_color(), visuals.weak_text_color())
-        };
-        let v = self.shown.volume(hit.vol);
-        let icon = if v.entry(hit.idx).is_dir() { "🗀" } else { "🗋" };
+        let pal = Palette::of_ui(ui);
+        let selected = self.selected == i;
         let painter = ui.painter().with_clip_rect(rect.shrink2(egui::vec2(8.0, 0.0)));
-        let left = rect.left() + 10.0;
-        painter.text(egui::pos2(left, rect.center().y), Align2::LEFT_CENTER, icon, FontId::proportional(20.0), weak);
-        let text_left = left + 30.0;
+        if selected {
+            painter.rect_filled(rect, CornerRadius::same(6), pal.accent_soft);
+            let bar = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.top() + 8.0),
+                Vec2::new(2.0, rect.height() - 16.0),
+            );
+            painter.rect_filled(bar, CornerRadius::same(1), pal.accent);
+        }
+        let (strong, weak) = if selected { (pal.ink, pal.ink2) } else { (pal.ink, pal.ink3) };
+        let v = self.shown.volume(hit.vol);
+        let is_dir = v.entry(hit.idx).is_dir();
+        let left = rect.left() + 18.0;
+        theme::paint_icon(&painter, egui::Rect::from_center_size(egui::pos2(left, rect.center().y), Vec2::splat(18.0)), is_dir, 18.0, &pal);
+        let text_left = left + 18.0;
         painter.text(
-            egui::pos2(text_left, rect.top() + 13.0),
+            egui::pos2(text_left, rect.top() + 16.0),
             Align2::LEFT_CENTER,
             v.name(hit.idx),
             FontId::proportional(15.0),
             strong,
         );
         painter.text(
-            egui::pos2(text_left, rect.top() + 31.0),
+            egui::pos2(text_left, rect.top() + 33.0),
             Align2::LEFT_CENTER,
             v.parent_path(hit.idx),
             FontId::proportional(11.5),
@@ -460,6 +473,8 @@ impl QuickBar {
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // The bar's window reports a theme of its own; it draws with the main window's instead.
+        ui.style_mut().visuals = theme::visuals(self.dark);
         // Alt+F4 and the like: eframe leaves closing a secondary window to the viewport's owner.
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         self.follow(close_requested, self.signals.take());
@@ -480,7 +495,10 @@ impl QuickBar {
         let command = if self.is_open { self.read_keys(&ctx) } else { None };
 
         let mut clicked = None;
-        let frame = egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(10, 0));
+        // A floating surface, opaque: the bar sits over whatever the desktop shows.
+        let frame = egui::Frame::new()
+            .fill(Palette::of_ui(ui).surface_strong)
+            .inner_margin(egui::Margin::symmetric(10, 0));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.allocate_ui(egui::vec2(ui.available_width(), INPUT_HEIGHT), |ui| {

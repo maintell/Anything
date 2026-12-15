@@ -9,8 +9,11 @@ use crate::mft_helper::MftHelper;
 use crate::preview::{Content, Preview, PreviewLoader, SaveError};
 use crate::quick_bar::{self, QuickBar};
 use crate::search::{Hit, SearchOptions, Searcher, Sort, find_row};
+use crate::theme::{self, Palette};
 use crate::util::{format_filetime, format_size, fs_path, group_digits, local_offset, volume_name, win32_alias};
-use eframe::egui::{self, Align, Color32, Key, Layout, Modifiers, RichText};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Key, Layout, Margin, Modifiers, RichText, Stroke, StrokeKind, Vec2,
+};
 use egui_extras::{Column, TableBuilder};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -1106,7 +1109,21 @@ impl AnythingApp {
 
     fn menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let t = self.t();
+        let p = Palette::of_ui(ui);
         let mut chosen_lang = None;
+        // Text on the window's own background, with a hover pill: a row of framed buttons would be
+        // the loudest thing on the window, and these are the least used.
+        {
+            let widgets = &mut ui.style_mut().visuals.widgets;
+            for visuals in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
+                visuals.weak_bg_fill = Color32::TRANSPARENT;
+                visuals.bg_stroke = Stroke::NONE;
+            }
+            widgets.hovered.weak_bg_fill = p.hover;
+            widgets.active.weak_bg_fill = p.press;
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
+        }
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button(t.menu_file, |ui| {
                 if ui.add(egui::Button::new(t.menu_reindex).shortcut_text("F5")).clicked() {
@@ -1169,28 +1186,60 @@ impl AnythingApp {
 
     fn search_bar(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
-        ui.add_space(6.0);
-        let row = egui::vec2(ui.available_width(), 30.0);
-        ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+        let p = Palette::of_ui(ui);
+        ui.add_space(8.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), theme::SEARCH_HEIGHT), egui::Sense::hover());
+        let id = egui::Id::unique(SEARCH_BOX_ID);
+        // Read before the field is drawn: a click on it repaints, so the ring is a frame behind at
+        // worst and never lags behind a keystroke.
+        let focused = ui.memory(|m| m.has_focus(id));
+        if ui.is_rect_visible(rect) {
+            let stroke = if focused { Stroke::new(1.5, p.accent) } else { Stroke::new(1.0, p.stroke_strong) };
+            ui.painter().rect(rect, CornerRadius::same(10), p.surface, stroke, StrokeKind::Inside);
+            theme::search_icon(
+                ui.painter(),
+                egui::pos2(rect.left() + 16.0, rect.center().y),
+                15.0,
+                if focused { p.accent } else { p.ink3 },
+            );
+        }
+
+        let field = egui::Rect::from_min_max(rect.min + Vec2::new(34.0, 1.0), rect.max - Vec2::new(10.0, 1.0));
+        let mut changed = false;
+        theme::inside(ui, field, Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            // A toggle takes the same hover fill as a row, and only the one that is on keeps a
+            // background: three filled pills would compete with the field itself.
+            ui.style_mut().visuals.widgets.hovered.weak_bg_fill = p.hover;
+            ui.style_mut().visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+            ui.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+            ui.style_mut().visuals.widgets.active.bg_stroke = Stroke::NONE;
             let toggle = |ui: &mut egui::Ui, on: &mut bool, label: &str, tip: &str| {
-                if ui.selectable_label(*on, RichText::new(label).monospace()).on_hover_text(tip).clicked() {
+                let (fill, color) = if *on { (p.accent_soft, p.accent) } else { (Color32::TRANSPARENT, p.ink3) };
+                let button = egui::Button::new(RichText::new(label).monospace().size(11.5).color(color))
+                    .fill(fill)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(26.0, 22.0));
+                if ui.add(button).on_hover_text(tip).clicked() {
                     *on = !*on;
                     true
                 } else {
                     false
                 }
             };
-            let mut changed = false;
             changed |= toggle(ui, &mut self.options.regex, ".*", t.menu_regex);
             changed |= toggle(ui, &mut self.options.match_path, "\\", t.menu_match_path);
             changed |= toggle(ui, &mut self.options.match_case, "Aa", t.menu_match_case);
 
             let resp = ui.add_sized(
-                [ui.available_width(), 28.0],
+                [ui.available_width(), theme::SEARCH_HEIGHT - 8.0],
                 egui::TextEdit::singleline(&mut self.query)
-                    .id(egui::Id::unique(SEARCH_BOX_ID))
+                    .id(id)
                     .hint_text(t.search_hint)
-                    .font(egui::TextStyle::Body)
+                    .font(egui::FontId::proportional(15.0))
+                    .frame(egui::Frame::NONE)
+                    .margin(Margin::symmetric(0, 5))
                     .align(egui::Align2::LEFT_CENTER),
             );
             if self.focus_search {
@@ -1200,19 +1249,27 @@ impl AnythingApp {
             if resp.changed() {
                 changed = true;
             }
-            if changed {
-                self.submit_search();
+            if resp.gained_focus() || resp.lost_focus() {
+                // The ring is drawn from the focus of the last frame; one repaint keeps it honest.
+                ui.ctx().request_repaint();
             }
         });
-        if let Some(err) = &self.search_error {
-            ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {err}"));
+        if changed {
+            self.submit_search();
         }
-        ui.add_space(4.0);
+        if let Some(err) = &self.search_error {
+            ui.add_space(2.0);
+            ui.label(RichText::new(format!("⚠ {err}")).size(theme::SMALL).color(p.bad));
+        }
+        ui.add_space(6.0);
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let t = self.t();
+        let p = Palette::of_ui(ui);
+        ui.add_space(3.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             let total = self.shown.total_entries();
             let count = group_digits(self.hits.len());
             let text = if self.query.trim().is_empty() {
@@ -1221,72 +1278,69 @@ impl AnythingApp {
                 let total_text = group_digits(total);
                 i18n::fill(i18n::plural(t.of_objects, total), &[("count", &count), ("total", &total_text)])
             };
-            ui.label(RichText::new(text).strong());
+            ui.label(RichText::new(text).size(13.0).color(p.ink));
             if self.searching {
                 ui.spinner();
             } else if !self.hits.is_empty() || !self.query.is_empty() {
-                ui.weak(format!("{:.0} ms", self.search_time.as_secs_f64() * 1000.0));
+                let ms = format!("{:.0} ms", self.search_time.as_secs_f64() * 1000.0);
+                ui.label(RichText::new(ms).monospace().size(theme::SMALL).color(p.ink3));
             }
             if let Some((msg, at)) = &self.status
                 && at.elapsed() < STATUS_DURATION
             {
-                ui.separator();
-                ui.label(RichText::new(msg).color(ui.visuals().warn_fg_color));
+                theme::divider(ui);
+                ui.label(RichText::new(msg).size(theme::SMALL).color(p.warn));
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if cfg!(windows)
-                    && !self.indexer.fast_indexing()
-                    && ui
-                        .add_enabled(self.helper_start.is_none(), egui::Button::new(t.fast_indexing).small())
-                        .on_hover_text(t.fast_indexing_tip)
-                        .clicked()
-                {
-                    self.start_fast_indexing(ctx);
-                }
                 let statuses: Vec<_> = self.indexer.status.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
                 for s in statuses.iter().rev() {
                     drive_chip(ui, s, t);
                 }
+                if cfg!(windows) && !self.indexer.fast_indexing() {
+                    let button = egui::Button::new(RichText::new(t.fast_indexing).size(theme::SMALL))
+                        .corner_radius(CornerRadius::same(9))
+                        .min_size(Vec2::new(0.0, 22.0));
+                    if ui
+                        .add_enabled(self.helper_start.is_none(), button)
+                        .on_hover_text(t.fast_indexing_tip)
+                        .clicked()
+                    {
+                        self.start_fast_indexing(ctx);
+                    }
+                    theme::divider(ui);
+                }
             });
         });
+        ui.add_space(3.0);
     }
 
     fn results_table(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let t = self.t();
+        let p = Palette::of_ui(ui);
         if self.hits.is_empty() {
-            ui.centered_and_justified(|ui| {
-                let msg = if self.index.volumes.is_empty() && self.indexer.is_busy() {
-                    t.indexing_drives
-                } else if self.searching {
-                    t.searching
-                } else if self.index.volumes.is_empty() {
-                    t.no_drives_indexed
-                } else {
-                    t.no_results
-                };
-                ui.weak(msg);
-            });
+            self.empty_results(ui);
             return;
         }
 
-        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
-        self.visible_rows = ((ui.available_height() - 24.0) / row_height).max(1.0) as usize;
+        let row_height = theme::ROW_HEIGHT;
+        self.visible_rows = ((ui.available_height() - theme::HEADER_HEIGHT) / row_height).max(1.0) as usize;
         let mut clicked: Option<usize> = None;
         let mut double_clicked = false;
         let mut menu_action: Option<(usize, RowAction)> = None;
         let mut header_click: Option<SortKey> = None;
+        let selected_row = self.selected_row;
+        let tz_offset = self.tz_offset;
 
-        let weak = ui.visuals().weak_text_color();
         let mut table = TableBuilder::new(ui)
-            .striped(true)
+            .striped(false)
             .resizable(true)
             .sense(egui::Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::initial(280.0).at_least(80.0).clip(true))
+            .column(Column::initial(280.0).at_least(120.0).clip(true))
             .column(Column::initial(420.0).at_least(80.0).clip(true))
-            .column(Column::initial(90.0).at_least(60.0))
-            .column(Column::remainder().at_least(120.0))
+            .column(Column::initial(90.0).at_least(64.0))
+            .column(Column::remainder().at_least(140.0))
             .min_scrolled_height(0.0);
         if self.scroll_to_selected {
             if let Some(row) = self.selected_row {
@@ -1297,7 +1351,7 @@ impl AnythingApp {
 
         let sort = self.sort;
         table
-            .header(24.0, |mut header| {
+            .header(theme::HEADER_HEIGHT, |mut header| {
                 for (key, title) in [
                     (SortKey::Name, t.col_name),
                     (SortKey::Path, t.col_path),
@@ -1305,14 +1359,34 @@ impl AnythingApp {
                     (SortKey::Modified, t.col_modified),
                 ] {
                     header.col(|ui| {
-                        let arrow = match (sort.key == key, sort.descending) {
-                            (true, false) => " ⏶",
-                            (true, true) => " ⏷",
-                            _ => "",
-                        };
-                        if ui.add(egui::Button::new(RichText::new(format!("{title}{arrow}")).strong()).frame(false)).clicked() {
-                            header_click = Some(key);
+                        // The rule under the header is drawn a cell at a time: cells are gapless, so
+                        // the four pieces read as one line.
+                        let cell = ui.max_rect();
+                        // No button padding, so a header sits exactly over the column it names.
+                        ui.spacing_mut().button_padding = Vec2::ZERO;
+                        let arrow = theme::sort_arrow(sort.key == key, sort.descending);
+                        let label = egui::Button::new(RichText::new(title).size(theme::SMALL).color(p.ink3)).frame(false);
+                        if matches!(key, SortKey::Size) {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if !arrow.is_empty() {
+                                    ui.label(RichText::new(arrow).size(theme::SMALL).color(p.accent));
+                                }
+                                if ui.add(label).clicked() {
+                                    header_click = Some(key);
+                                }
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                if ui.add(label).clicked() {
+                                    header_click = Some(key);
+                                }
+                                if !arrow.is_empty() {
+                                    ui.label(RichText::new(arrow).size(theme::SMALL).color(p.accent));
+                                }
+                            });
                         }
+                        ui.painter().hline(cell.x_range(), cell.bottom() - 0.5, Stroke::new(1.0, p.stroke));
                     });
                 }
             })
@@ -1322,27 +1396,46 @@ impl AnythingApp {
                     let hit = self.hits[i];
                     let v = self.shown.volume(hit.vol);
                     let e = *v.entry(hit.idx);
-                    row.set_selected(self.selected_row == Some(i));
+                    let is_selected = selected_row == Some(i);
+                    row.set_selected(is_selected);
                     let dim = e.attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0;
+                    let name_color = if dim { p.ink3 } else { p.ink };
 
                     row.col(|ui| {
-                        let icon = if e.is_dir() { "🗀" } else { "🗋" };
-                        let mut text = RichText::new(format!("{icon} {}", v.name(hit.idx)));
-                        if dim {
-                            text = text.color(weak);
+                        let cell = ui.max_rect();
+                        if is_selected {
+                            // The accent marks the row's own edge, so a selected row is findable
+                            // without reading the fill.
+                            let bar = egui::Rect::from_min_size(cell.left_top(), Vec2::new(2.0, cell.height()));
+                            ui.painter().rect_filled(bar, CornerRadius::same(1), p.accent);
                         }
-                        ui.add(egui::Label::new(text).truncate().selectable(false));
+                        let (icon, _) = ui.allocate_exact_size(Vec2::new(16.0, row_height), egui::Sense::hover());
+                        theme::paint_icon(ui.painter(), icon, e.is_dir(), 16.0, &p);
+                        ui.add_space(1.0);
+                        ui.add(egui::Label::new(RichText::new(v.name(hit.idx)).color(name_color)).truncate().selectable(false));
                     });
                     row.col(|ui| {
-                        ui.add(egui::Label::new(RichText::new(v.parent_path(hit.idx)).color(weak)).truncate().selectable(false));
+                        ui.add(
+                            egui::Label::new(RichText::new(v.parent_path(hit.idx)).size(12.5).color(p.ink2))
+                                .truncate()
+                                .selectable(false),
+                        );
                     });
                     row.col(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add(egui::Label::new(format_size(e.size)).selectable(false));
+                            ui.add(
+                                egui::Label::new(RichText::new(format_size(e.size)).monospace().size(12.5).color(p.ink2))
+                                    .selectable(false),
+                            );
                         });
                     });
                     row.col(|ui| {
-                        ui.add(egui::Label::new(format_filetime(e.mtime, self.tz_offset)).selectable(false));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format_filetime(e.mtime, tz_offset)).monospace().size(12.5).color(p.ink2),
+                            )
+                            .selectable(false),
+                        );
                     });
 
                     let resp = row.response();
@@ -1401,11 +1494,48 @@ impl AnythingApp {
         }
     }
 
-    fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    /// What the list says when it has nothing to show: which state it is in, and for an empty
+    /// search, what can be typed into the field.
+    fn empty_results(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
+        let p = Palette::of_ui(ui);
+        let unindexed = self.index.volumes.is_empty();
+        let (msg, hint) = if unindexed && self.indexer.is_busy() {
+            (t.indexing_drives, None)
+        } else if self.searching {
+            (t.searching, None)
+        } else if unindexed {
+            (t.no_drives_indexed, None)
+        } else {
+            (t.no_results, Some(t.search_hint))
+        };
+        ui.centered_and_justified(|ui| {
+            ui.vertical_centered(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(52.0, 52.0), egui::Sense::hover());
+                if unindexed {
+                    theme::paint_icon(ui.painter(), rect, true, 46.0, &p);
+                } else {
+                    theme::search_icon(ui.painter(), rect.center(), 46.0, p.ink3);
+                }
+                ui.add_space(12.0);
+                ui.label(RichText::new(msg).size(15.0).color(p.ink2));
+                if let Some(hint) = hint {
+                    ui.add_space(5.0);
+                    ui.label(RichText::new(hint).size(theme::SMALL).color(p.ink3));
+                }
+            });
+        });
+    }
+
+fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let t = self.t();
+        let p = Palette::of_ui(ui);
         let Some(hit) = self.selected else {
-            ui.add_space(12.0);
-            ui.weak(t.select_to_preview);
+            ui.add_space(14.0);
+            ui.vertical_centered(|ui| {
+                ui.add_space(20.0);
+                ui.label(RichText::new(t.select_to_preview).size(theme::SMALL).color(p.ink3));
+            });
             return;
         };
         self.load_preview();
@@ -1415,24 +1545,35 @@ impl AnythingApp {
         let path = v.full_path(hit.idx);
         let source = v.source;
 
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (icon, _) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
+            theme::paint_icon(ui.painter(), icon, e.is_dir(), 18.0, &p);
+            ui.add(egui::Label::new(RichText::new(&name).size(16.0).color(p.ink)).truncate().selectable(false));
+        });
+        ui.add(egui::Label::new(RichText::new(&path).size(theme::SMALL).color(p.ink2)).truncate().selectable(false))
+            .on_hover_text(&path);
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(i18n::fill(
+                t.indexed_by,
+                &[
+                    ("size", &format_size(e.size)),
+                    ("date", &format_filetime(e.mtime, self.tz_offset)),
+                    (
+                        "source",
+                        match source {
+                            Source::Mft => t.source_mft,
+                            Source::Walk => t.source_walk,
+                        },
+                    ),
+                ],
+            ))
+            .size(12.0)
+            .color(p.ink3),
+        );
         ui.add_space(6.0);
-        ui.add(egui::Label::new(RichText::new(&name).heading()).wrap());
-        ui.add(egui::Label::new(RichText::new(&path).small().weak()).wrap());
-        ui.weak(i18n::fill(
-            t.indexed_by,
-            &[
-                ("size", &format_size(e.size)),
-                ("date", &format_filetime(e.mtime, self.tz_offset)),
-                (
-                    "source",
-                    match source {
-                        Source::Mft => t.source_mft,
-                        Source::Walk => t.source_walk,
-                    },
-                ),
-            ],
-        ));
-        ui.add_space(4.0);
 
         let mut action = None;
         let (mut begin_edit, mut save, mut force_save, mut cancel, mut reload) = (false, false, false, false, false);
@@ -1441,7 +1582,9 @@ impl AnythingApp {
         let not_editable = self.preview.as_ref().and_then(|p| p.not_editable.clone());
 
         ui.horizontal_wrapped(|ui| {
-            if ui.button(t.open).clicked() {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // One accent button: what a click or a double click does.
+            if theme::primary_button(ui, t.open).clicked() {
                 action = Some(RowAction::Open);
             }
             if ui.button(t.show_in_folder).clicked() {
@@ -1503,28 +1646,38 @@ impl AnythingApp {
                 });
             }
         }
-        ui.separator();
-
-        if let Some(p) = self.preview.as_mut() {
-            if p.editing {
-                egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::multiline(&mut p.buffer)
-                            .code_editor()
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(40)
-                            .lock_focus(true),
-                    );
-                    if resp.changed() {
-                        p.dirty = true;
+        ui.add_space(8.0);
+        // The body of the pane, on its own surface: a text, an image or a folder listing reads as
+        // content rather than as more chrome.
+        let pal = p;
+        egui::Frame::new()
+            .fill(pal.surface)
+            .stroke(Stroke::new(1.0, pal.stroke))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                if let Some(p) = self.preview.as_mut() {
+                    if p.editing {
+                        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut p.buffer)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(40)
+                                    .lock_focus(true),
+                            );
+                            if resp.changed() {
+                                p.dirty = true;
+                            }
+                        });
+                    } else {
+                        show_content(ui, &mut p.content, t);
                     }
-                });
-            } else {
-                show_content(ui, &mut p.content, t);
-            }
-        } else if self.preview_request.is_some() {
-            ui.weak(t.loading_preview);
-        }
+                } else if self.preview_request.is_some() {
+                    ui.label(RichText::new(t.loading_preview).size(theme::SMALL).color(pal.ink3));
+                }
+            });
 
         if begin_edit {
             self.start_edit();
@@ -1655,6 +1808,9 @@ impl AnythingApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            // Centred when it first appears, and draggable from there on.
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
                 ui.strong(t.language);
                 ui.horizontal(|ui| {
@@ -1780,6 +1936,8 @@ impl AnythingApp {
         egui::Window::new(t.help_title)
             .open(&mut open)
             .default_width(520.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let rows: &[(&str, &str)] = &[
@@ -1856,6 +2014,7 @@ impl AnythingApp {
 }
 
 fn show_content(ui: &mut egui::Ui, content: &mut Content, t: &Strings) {
+    let pal = Palette::of_ui(ui);
     // Uploaded once; the texture is freed when the preview is replaced.
     if let Content::Image(image) = content
         && let Some(pixels) = image.pixels.take()
@@ -1895,7 +2054,12 @@ fn show_content(ui: &mut egui::Ui, content: &mut Content, t: &Strings) {
             ui.weak(i18n::fill(i18n::plural(t.directory_items, *total), &[("count", &count)]));
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 for (is_dir, name) in entries {
-                    ui.label(format!("{} {name}", if *is_dir { "🗀" } else { "🗋" }));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (icon, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                        theme::paint_icon(ui.painter(), icon, *is_dir, 14.0, &pal);
+                        ui.label(RichText::new(name).color(if *is_dir { pal.ink } else { pal.ink2 }));
+                    });
                 }
                 if *total > entries.len() {
                     let more = (total - entries.len()).to_string();
@@ -1911,18 +2075,19 @@ fn show_content(ui: &mut egui::Ui, content: &mut Content, t: &Strings) {
 
 fn drive_chip(ui: &mut egui::Ui, s: &crate::indexer::VolumeStatus, t: &Strings) {
     use std::sync::atomic::Ordering;
+    let p = Palette::of_ui(ui);
     let letter = volume_name(s.drive.letter);
     let progress = s.progress.load(Ordering::Relaxed);
     let total = s.total.load(Ordering::Relaxed);
-    let (text, color, tip) = match &s.phase {
-        Phase::Waiting => (format!("{letter} …"), None, t.drive_waiting.to_string()),
+    let (text, dot, tip) = match &s.phase {
+        Phase::Waiting => (letter, p.ink3, t.drive_waiting.to_string()),
         Phase::Indexing(Source::Mft) => {
             let pct = (progress * 100).checked_div(total).unwrap_or(0);
-            (format!("{letter} {pct}%"), None, t.drive_reading_mft.to_string())
+            (format!("{letter} {pct}%"), p.accent, t.drive_reading_mft.to_string())
         }
         Phase::Indexing(Source::Walk) => (
             format!("{letter} {}", group_digits(progress)),
-            None,
+            p.accent,
             if cfg!(windows) { t.drive_scanning_admin } else { t.drive_scanning }.to_string(),
         ),
         Phase::Ready => {
@@ -1958,20 +2123,13 @@ fn drive_chip(ui: &mut egui::Ui, s: &crate::indexer::VolumeStatus, t: &Strings) 
             if let Some(err) = &s.cache_error {
                 tip.push_str(&format!("\n{}", i18n::fill(t.drive_cache_error, &[("error", err)])));
             }
-            let mark = if s.refreshing { "⟳" } else { "✔" };
-            (format!("{letter} {mark}"), Some(Color32::from_rgb(90, 170, 90)), tip)
+            // A dot says the state without a glyph for each one: green is indexed, the accent is
+            // being worked on (or refreshed), every drive is otherwise quiet.
+            (letter, if s.refreshing { p.accent } else { p.good }, tip)
         }
-        Phase::Failed(err) => (
-            format!("{letter} ✖"),
-            Some(ui.visuals().error_fg_color),
-            i18n::fill(t.index_failed, &[("error", err)]),
-        ),
+        Phase::Failed(err) => (letter, p.bad, i18n::fill(t.index_failed, &[("error", err)])),
     };
-    let mut rt = RichText::new(text).small();
-    if let Some(c) = color {
-        rt = rt.color(c);
-    }
-    ui.label(rt).on_hover_text(tip);
+    theme::chip(ui, &text, Some(dot)).on_hover_text(tip);
     if matches!(s.phase, Phase::Indexing(_)) || s.refreshing {
         ui.spinner();
     }
@@ -2028,6 +2186,10 @@ impl eframe::App for AnythingApp {
         let ctx = ui.ctx().clone();
 
         if self.background.is_some() {
+            // The bar is its own window and would otherwise follow the theme that window reports;
+            // it takes this one's instead, so the two never disagree.
+            let dark = ui.visuals().dark_mode;
+            self.quick_bar.lock().unwrap_or_else(|e| e.into_inner()).set_dark(dark);
             quick_bar::register(&ctx, &self.quick_bar);
         }
         if self.pending.is_none() && self.editor_confirm.is_none() && !self.close_notice {
@@ -2038,17 +2200,24 @@ impl eframe::App for AnythingApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui, &ctx));
-        egui::Panel::top("search").show(ui, |ui| self.search_bar(ui));
-        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui, &ctx));
+        let p = Palette::of_ui(ui);
+        // The window is one grey; only the list gets a surface of its own, so the results are the
+        // one thing that reads as content.
+        let bar = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 10, right: 10, top: 4, bottom: 2 });
+        let strip = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(12, 0));
+        let list = egui::Frame::new().fill(p.surface).inner_margin(Margin { left: 10, right: 10, top: 0, bottom: 0 });
+        egui::Panel::top("menu").frame(bar).show_separator_line(false).show(ui, |ui| self.menu_bar(ui, &ctx));
+        egui::Panel::top("search").frame(strip).show_separator_line(false).show(ui, |ui| self.search_bar(ui));
+        egui::Panel::bottom("status").frame(strip).show_separator_line(false).show(ui, |ui| self.status_bar(ui, &ctx));
         if self.show_preview {
             egui::Panel::right("preview")
                 .resizable(true)
                 .default_size(420.0)
                 .min_size(240.0)
+                .frame(strip)
                 .show(ui, |ui| self.preview_panel(ui, &ctx));
         }
-        egui::CentralPanel::default().show(ui, |ui| self.results_table(ui, &ctx));
+        egui::CentralPanel::default().frame(list).show(ui, |ui| self.results_table(ui, &ctx));
 
         self.settings_window(&ctx);
         self.help_window(&ctx);
