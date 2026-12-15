@@ -11,8 +11,13 @@ All notable changes to this project are documented here. The format follows
 - A full index build writes with two threads and 64 MB each instead of one thread with 15 MB, and it
   no longer merges the segments it has just written. On a million files the build drops from
   325-452 s to 23 s at a 295 MiB peak, and the index it leaves behind is unchanged (~335 MiB on
-  disk, 3.2 MiB of heap). `ANYTHING_BUILD_THREADS`, `ANYTHING_BUILD_MB` and `ANYTHING_BUILD_MERGE`
+  disk, 4.4 MiB of heap). `ANYTHING_BUILD_THREADS`, `ANYTHING_BUILD_MB` and `ANYTHING_BUILD_MERGE`
   tune it; `docs/tantivy-migration.md` has the measured curve.
+- The substring confirmation reads a borrowed row and keeps one sort key per surviving document
+  instead of a whole record, which takes a broad substring from 180 ms to 148 ms and from 463 ms to
+  367 ms on a million files. Confirming against the string fast fields instead was measured and is
+  30-90 % slower — Tantivy's string fast fields are dictionary-encoded — so `docs/tantivy-migration.md`
+  §6 records the numbers and what is left to try.
 
 ## [0.1.0] - 2026-12-15
 

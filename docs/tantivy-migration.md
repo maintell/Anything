@@ -141,18 +141,19 @@ build time, private bytes, working set, index size and query latency.
 
 Measured on 2026-12-15, Windows 11, one 1 025 000-entry volume (1 000 000 files in 25 000 folders,
 names of ~20 characters, 24 words, 12 extensions, three CJK/accented names). Both engines in one
-process, the Tantivy one with the default [`BuildConfig`](../src/tantivy_engine/engine.rs):
+process, the Tantivy one with the default [`BuildConfig`](../src/tantivy_engine/engine.rs). Timings
+on this machine vary by ±20 % between runs, so the shapes matter more than the last digit.
 
 | | in-memory | Tantivy |
 | --- | --- | --- |
-| Build | 1.2 s | open 0.2 s + fill **22.9 s** (44 822 docs/s) |
-| Private bytes, the index held | +121.8 MiB (123.1 MiB in total) | **+3.2 MiB** over that same 123.1 MiB |
-| Peak private bytes while building | — | 294.6 MiB (see below) |
-| Working set, the index held | 107.1 MiB | 111.6 MiB (the writer is dropped before this is read) |
-| Index on disk | 123.1 MiB snapshot | **334.8 MiB** (≈342 B/entry) |
-| After 30 queries | — | private 165.9 MiB (+42.8 MiB), working set 349.2 MiB |
+| Build | 1.2 s | open 0.2 s + fill **23-26 s** (40 000-44 800 docs/s) |
+| Private bytes, the index held | +121.8 MiB (123.1 MiB in total) | **+4.4 MiB** over that same 123.1 MiB |
+| Peak private bytes while building | — | 294.9 MiB (see below) |
+| Working set, the index held | 107.1 MiB | 112.0 MiB (the writer is dropped before this is read) |
+| Index on disk | 123.1 MiB snapshot | **334.4 MiB** (≈342 B/entry) |
+| After 30 queries | — | private 157.2 MiB (+34.1 MiB), working set 340.6 MiB |
 
-The heap goal is met and then some: the engine holds 3 MiB instead of 122 MiB, because the entries
+The heap goal is met and then some: the engine holds 4 MiB instead of 122 MiB, because the entries
 are in mapped segment files. The price is the disk (2.7× the heap it replaces) and the peak the
 build itself reaches.
 
@@ -160,28 +161,60 @@ build itself reaches.
 
 | query | hits | in-memory, all hits | Tantivy, first 100 |
 | --- | --- | --- | --- |
-| `report` | 82 783 | 16.0 ms | 179.7 ms |
-| `invoice` | 82 503 | 14.9 ms | 168.4 ms |
-| `draft` | 214 017 | 14.0 ms | 463.2 ms |
-| `report !draft` | 68 025 | 16.6 ms | 170.1 ms |
-| `*.json` | 83 236 | 27.6 ms | 242.8 ms |
-| `report2026` (3 hits) | 3 | 17.5 ms | **0.07 ms** |
-| `ext:rs` | 83 104 | 13.7 ms | **5.4 ms** |
-| `ext:pdf size:>1mb` | 62 413 | 15.9 ms | **6.6 ms** |
-| `size:>2mb` | 500 064 | 8.7 ms | 9.8 ms |
-| `dm:>2025-01-01` | 0 | 4.9 ms | **0.13 ms** |
+| `report` | 82 783 | 21.6 ms | 148.2 ms |
+| `invoice` | 82 503 | 24.9 ms | 143.1 ms |
+| `draft` | 214 017 | 21.8 ms | 367.4 ms |
+| `report !draft` | 68 025 | 21.9 ms | 173.3 ms |
+| `*.json` | 83 236 | 38.7 ms | 346.2 ms |
+| `report2026` (3 hits) | 3 | 23.3 ms | **0.07 ms** |
+| `ext:rs` | 83 104 | 22.4 ms | **5.3 ms** |
+| `ext:pdf size:>1mb` | 62 413 | 23.3 ms | **6.9 ms** |
+| `size:>2mb` | 500 064 | 12.6 ms | 12.2 ms |
+| `dm:>2025-01-01` | 0 | 8.9 ms | **0.15 ms** |
 
 The old engine costs the same whatever the query is: it walks a precomputed sort order once, in
 parallel. The new one pays for what it actually matches, which is why a rare term or a filter is
-250× and 2.5× faster, and why a substring that half the volume matches is 11-33× slower.
+150× and 4× faster, and why a substring that a tenth of the volume matches is 7-17× slower.
 
 The two rows that are cheap isolate the cost: `report2026` (three hits) at 0.07 ms is the gram query
-and the top-100 sort, and `size:>2mb` (500 064 hits, no confirmation, still sorted) at 9.8 ms is
-the same path over half a million documents. The 170-460 ms of the common substrings is therefore
-the confirmation of the needle: ~2.3 µs per candidate, because `engine::search` materialises the
-**stored document** for every candidate before the check runs. That is the one fix step 2 must make:
-confirm against the `name_lower` / `path_lower` fast field, which is a docvalue read instead of
-a stored-document decode, before any of this is put in front of a keystroke.
+and the top-100 sort, and `size:>2mb` (500 064 hits, no confirmation, still sorted) at 12.2 ms is
+the same path over half a million documents. The 140-370 ms of the common substrings is therefore
+the confirmation of the needle — ~1.8 µs per candidate, to decode the stored document, check the
+text and keep the sort key.
+
+### The fast-field confirmation was measured and rejected
+
+The obvious way to make that check cheaper — confirm against the `name_lower` / `path_lower` fast
+field instead of decoding a stored document — was built and measured on the same volume, and it is
+**slower**:
+
+| where the text comes from | `report` (82 783) | `draft` (214 017) | per candidate |
+| --- | --- | --- | --- |
+| stored document, first version (a `FileRecord` per candidate) | 179.7 ms | 463.2 ms | 2.2 µs |
+| `name_lower` only | 274.3 ms | 749.6 ms | 3.3 µs |
+| `name_lower` and `path_lower` | 340.3 ms | 908.1 ms | 4.1 µs |
+| stored document, now (a borrowed `Row` and a sort key) | **148.2 ms** | **367.4 ms** | 1.8 µs |
+
+A Tantivy string fast field is **dictionary-encoded**: reading one value is a term-dictionary
+lookup (~1.1 µs), while decoding the whole stored document is ~2.2 µs and yields every field at
+once. The document store is therefore the cheaper source of text, and the code keeps it: the
+fast-field experiment was reverted. What survives from it is the shape that made the first version
+slower — the checks now read a borrowed `Row` (no `ext` string built per candidate) and each
+survivor carries only a sort key instead of a whole record, which is where the 20 % over the first
+version comes from.
+
+What that leaves for substrings, in order of plausibility:
+
+1. **Fewer matches to confirm** — not available. For `report`, the 82 783 candidates *are* the
+   82 783 real matches; no index-side trick removes them.
+2. **A cheaper source of text than either** — a memory-mapped side file of fixed-stride names, read
+   as `&str` slices (~50 ns): the in-memory arena moved to disk. That is a second structure to keep
+   in step with every commit, which is why it is not here; it is the only measured way to get a
+   broad substring below a microsecond per match.
+3. **Keep substrings in front of the keystroke elsewhere** — the in-memory sorted arrays answer them
+   in ~20 ms. Letting the Tantivy index serve the structured queries (3-150× faster) while the
+   in-memory snapshot keeps interactive substring search is a hybrid, and a legitimate answer for
+   step 2 rather than an implementation detail.
 
 ### What the 451 s build actually was
 
@@ -218,15 +251,15 @@ Three things fall out of it:
 
 The peak includes the 122.1 MiB in-memory volume the benchmark keeps alive for comparison, so a
 build's own spike is about 170 MiB at the default. It is freed before `bulk_fill` returns — the
-index afterwards costs 3.2 MiB of heap — but it is real: a machine with very little memory should
+index afterwards costs 4.4 MiB of heap — but it is real: a machine with very little memory should
 lower `ANYTHING_BUILD_MB` rather than trust the default.
 
-**A million files now cost 23 s**, so a 5 M-file drive costs about two minutes and 1.7 GiB of index.
-That makes the incremental feed of step 2 worth having rather than urgent: a cold start is a few
-seconds of a background thread, not a reason to keep the app unusable.
+**A million files now cost 23-26 s**, so a 5 M-file drive costs about two minutes and 1.7 GiB of
+index. That makes the incremental feed of step 2 worth having rather than urgent: a cold start is a
+few seconds of a background thread, not a reason to keep the app unusable.
 
-**The index is 2.7× the heap it replaces.** 334.8 MiB on disk against 123.1 MiB of heap per million
-entries, and 349 MiB of working set once every page has been touched. Disk is the cheaper resource
+**The index is 2.7× the heap it replaces.** 334.4 MiB on disk against 123.1 MiB of heap per million
+entries, and 341 MiB of working set once every page has been touched. Disk is the cheaper resource
 here, but it is per drive, it is written on every rebuild, and it is what a user on a slow disk or
 with an antivirus that scans new files will feel.
 

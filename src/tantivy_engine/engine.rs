@@ -11,7 +11,7 @@
 //! arenas are a build-time buffer, so a build may use hundreds of megabytes for a few seconds and
 //! then give all of it back, while the index it leaves behind is still mapped from disk.
 
-use super::query::translate;
+use super::query::{Row, translate};
 use super::schema::{FileRecord, Fields, SCHEMA_VERSION, build_schema};
 use super::writer::{BatchConfig, BatchWriter};
 use crate::index::SortKey;
@@ -227,20 +227,26 @@ impl SearchEngine {
     /// the stored fields are read for those `limit` documents alone, so a query that matches
     /// millions of files still costs one page of memory.
     ///
-    /// A query with a [`super::query::Verify`] — a `regex:` Tantivy's automaton refuses, a `*`
-    /// wildcard — cannot be paged that way, because the count and the page both depend on checks
-    /// that run per document. That path collects the candidates, checks them and sorts them, which
-    /// is what the in-memory engine does for the same queries.
+    /// A query with a [`super::query::Verify`] — a multi-gram substring, a `regex:`, a bare `*` —
+    /// cannot be paged that way, because the count and the page both depend on a check per
+    /// document. That path decodes the candidates, decides each one and sorts the survivors by the
+    /// key it read from the same document; the sorting reads nothing twice. It is bounded by the
+    /// number of *matches*, which is what makes a broad substring the slow case (§6).
     pub fn search(&self, query: &Query, sort: Sort, limit: usize, offset: usize) -> tantivy::Result<Page> {
         let plan = translate(query, &self.fields)?;
         let searcher = self.reader.searcher();
         match &plan.verify {
             None => self.page_sorted(searcher, &*plan.query, sort, limit, offset),
             Some(verify) => {
-                let mut records = self.matching(searcher, &*plan.query, &**verify)?;
-                sort_records(&mut records, sort);
-                let total = records.len();
-                let records = records.into_iter().skip(offset).take(limit).collect();
+                let mut survivors = self.survivors(&searcher, &*plan.query, &**verify, sort)?;
+                // Stable, so rows with the same key keep the order the segments produced them in.
+                survivors.sort_by(|a, b| a.0.cmp(&b.0));
+                if sort.descending {
+                    survivors.reverse();
+                }
+                let total = survivors.len();
+                let addresses = survivors.into_iter().skip(offset).take(limit).map(|(_, address)| address).collect();
+                let records = self.records_of(&searcher, addresses)?;
                 Ok(Page { total, records })
             }
         }
@@ -268,30 +274,58 @@ impl SearchEngine {
                 (count, page.into_iter().map(|(_, address)| address).collect())
             }
         };
-        let records = self.records_of(searcher, addresses)?;
+        let records = self.records_of(&searcher, addresses)?;
         Ok(Page { total, records })
     }
 
-    /// The slow path: every document the query matched, checked by hand.
-    fn matching(&self, searcher: Searcher, query: &dyn TantivyQuery, verify: &dyn Fn(&FileRecord) -> bool) -> tantivy::Result<Vec<FileRecord>> {
+    /// The candidates that pass the checks, each with the key its place in the result depends on.
+    ///
+    /// The checks read the name and the path from the **stored document**, not from the fast
+    /// fields: a Tantivy string fast field is dictionary-encoded, so reading one value costs a
+    /// term-dictionary lookup (~1.1 µs), while decoding the whole document costs about 2.2 µs and
+    /// yields every field at once. Measured both ways on a million files: 180 ms against 274-340 ms
+    /// for the same query, so this is the cheaper source of text.
+    fn survivors(
+        &self,
+        searcher: &Searcher,
+        query: &dyn TantivyQuery,
+        verify: &dyn Fn(&Row<'_>) -> bool,
+        sort: Sort,
+    ) -> tantivy::Result<Vec<(Key, DocAddress)>> {
         let addresses: Vec<DocAddress> = searcher.search(query, &AddressCollector)?;
-        let records = self.records_of(searcher, addresses)?;
-        Ok(records.into_iter().filter(|record| verify(record)).collect())
+        let mut survivors = Vec::with_capacity(addresses.len());
+        for address in addresses {
+            let document: TantivyDocument = searcher.doc(address)?;
+            let record = self.record_of(&document, address)?;
+            let row = Row {
+                name: &record.name,
+                path: &record.path,
+                is_dir: record.is_dir,
+                size: record.size,
+                modified: record.modified,
+            };
+            if verify(&row) {
+                survivors.push((Key::of(sort.key, &record.name, &record.path, record.size, record.modified), address));
+            }
+        }
+        Ok(survivors)
     }
 
     /// The records of `addresses`, read from the document store.
-    fn records_of(&self, searcher: Searcher, addresses: Vec<DocAddress>) -> tantivy::Result<Vec<FileRecord>> {
+    fn records_of(&self, searcher: &Searcher, addresses: Vec<DocAddress>) -> tantivy::Result<Vec<FileRecord>> {
         let mut records = Vec::with_capacity(addresses.len());
         for address in addresses {
             let document: TantivyDocument = searcher.doc(address)?;
-            // A document without its stored fields is a broken index, not a document to skip:
-            // skipping would silently return fewer rows than the page asked for.
-            let record = FileRecord::from_document(&document, &self.fields).ok_or_else(|| {
-                tantivy::TantivyError::SchemaError(format!("stored fields are missing from document {address:?}"))
-            })?;
-            records.push(record);
+            records.push(self.record_of(&document, address)?);
         }
         Ok(records)
+    }
+
+    /// One document as a record. A document without its stored fields is a broken index, not a
+    /// document to skip: skipping would silently return fewer rows than the page asked for.
+    fn record_of(&self, document: &TantivyDocument, address: DocAddress) -> tantivy::Result<FileRecord> {
+        FileRecord::from_document(document, &self.fields)
+            .ok_or_else(|| tantivy::TantivyError::SchemaError(format!("stored fields are missing from document {address:?}")))
     }
 
     /// How many documents `query` matches, without ranking any of them.
@@ -300,22 +334,34 @@ impl SearchEngine {
         let searcher = self.reader.searcher();
         match &plan.verify {
             None => searcher.search(&*plan.query, &Count),
-            Some(verify) => Ok(self.matching(searcher, &*plan.query, &**verify)?.len()),
+            Some(verify) => Ok(self
+                .survivors(&searcher, &*plan.query, &**verify, Sort::default())?
+                .len()),
         }
     }
 }
 
-/// Sorts a scanned result in place, by the column the UI asked for and then by path, so two
-/// records with the same size or date always come out in the same order.
-fn sort_records(records: &mut [FileRecord], sort: Sort) {
-    match sort.key {
-        SortKey::Name => records.sort_by_cached_key(|r| (r.name.to_lowercase(), r.path.clone())),
-        SortKey::Path => records.sort_by_cached_key(|r| (r.path.to_lowercase(), r.path.clone())),
-        SortKey::Size => records.sort_by_cached_key(|r| (r.size, r.path.clone())),
-        SortKey::Modified => records.sort_by_cached_key(|r| (r.modified, r.path.clone())),
-    }
-    if sort.descending {
-        records.reverse();
+/// The sort key of a scanned row, in one type so the four columns can share one `sort`.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    /// A name or a path, lowercased.
+    Text(String),
+    /// A size in bytes.
+    Count(u64),
+    /// A last write time, in FILETIME ticks.
+    Date(i64),
+}
+
+impl Key {
+    /// The key `sort` orders by. The name and the path are lowercased here, because the columns
+    /// they are compared as are lowercased.
+    fn of(sort: SortKey, name: &str, path: &str, size: u64, modified: i64) -> Key {
+        match sort {
+            SortKey::Name => Key::Text(name.to_lowercase()),
+            SortKey::Path => Key::Text(path.to_lowercase()),
+            SortKey::Size => Key::Count(size),
+            SortKey::Modified => Key::Date(modified),
+        }
     }
 }
 

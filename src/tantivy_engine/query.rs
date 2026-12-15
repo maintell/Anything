@@ -21,10 +21,9 @@
 //! query still narrows the candidates; a query that is nothing but such a clause therefore scans,
 //! exactly as the in-memory engine does for the same query.
 
-use super::schema::{Fields, FileRecord};
+use super::schema::Fields;
 use super::tokenizer::{MIN_GRAM, grams};
 use crate::search::{Clause, Cmp, Query, Test};
-use std::borrow::Cow;
 use std::ops::Bound;
 use tantivy::Term;
 use tantivy::query::{
@@ -33,7 +32,7 @@ use tantivy::query::{
 use tantivy::schema::{Field, IndexRecordOption};
 
 /// A check on a document that Tantivy cannot express as a query, run on every candidate.
-pub type Verify<'a> = Box<dyn Fn(&FileRecord) -> bool + 'a>;
+pub type Verify<'a> = Box<dyn for<'r> Fn(&Row<'r>) -> bool + 'a>;
 
 /// What a query became: a Tantivy query, and the checks to apply to its matches.
 pub struct Plan<'a> {
@@ -54,10 +53,10 @@ pub fn translate<'a>(query: &'a Query, fields: &Fields) -> tantivy::Result<Plan<
             // A query that only narrows: it runs, and the clause still decides itself.
             Some((part, false)) => {
                 parts.push((Occur::Must, part));
-                checks.push(Box::new(move |record| clause_matches(clause, record, case)));
+                checks.push(Box::new(move |row| clause_matches(clause, row, case)));
             }
             // Not expressible: the clause decides on its own which documents pass.
-            None => checks.push(Box::new(move |record| clause_matches(clause, record, case))),
+            None => checks.push(Box::new(move |row| clause_matches(clause, row, case))),
         }
     }
     let query: Box<dyn TantivyQuery> = match parts.len() {
@@ -70,7 +69,7 @@ pub fn translate<'a>(query: &'a Query, fields: &Fields) -> tantivy::Result<Plan<
     } else {
         // Every check is already in its final form (the `!` of its clause included), so they are
         // all ANDed as they are.
-        Some(Box::new(move |record| checks.iter().all(|check| check(record))))
+        Some(Box::new(move |row| checks.iter().all(|check| check(row))))
     };
     Ok(Plan { query, verify })
 }
@@ -278,29 +277,50 @@ fn i64_bounds(cmp: Cmp) -> (Bound<i64>, Bound<i64>) {
 
 // ─── The checks Tantivy cannot run ──────────────────────────────────────────
 
-/// Whether `clause` matches `record`, with its `!` applied: the same rules as
+/// The values a per-document check reads: the name and the path **as typed**, and the three
+/// columns a filter can test. A check lowercases the text itself when the query is
+/// case-insensitive, because the needle it compares against is already lowercased by the parser.
+pub struct Row<'a> {
+    pub name: &'a str,
+    pub path: &'a str,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: i64,
+}
+
+/// Whether `clause` matches `row`, with its `!` applied: the same rules as
 /// [`crate::search::Query`] applies to an in-memory entry.
-fn clause_matches(clause: &Clause, record: &FileRecord, case: bool) -> bool {
-    let hit = clause.kind.as_ref().is_none_or(|kind| record_matches(kind, record, case))
-        && clause.alts.iter().any(|test| record_matches(test, record, case));
+fn clause_matches(clause: &Clause, row: &Row<'_>, case: bool) -> bool {
+    let hit = clause.kind.as_ref().is_none_or(|kind| row_matches(kind, row, case))
+        && clause.alts.iter().any(|test| row_matches(test, row, case));
     hit != clause.negate
 }
 
-fn record_matches(test: &Test, record: &FileRecord, case: bool) -> bool {
+fn row_matches(test: &Test, row: &Row<'_>, case: bool) -> bool {
     match test {
         Test::Text { needle, path, .. } => {
-            let hay: Cow<'_, str> = if *path { Cow::Borrowed(&record.path) } else { Cow::Borrowed(&record.name) };
-            let hay = if case { hay } else { Cow::Owned(hay.to_lowercase()) };
+            let hay = if *path { row.path } else { row.name };
             // `needle` is already lowercased unless the query matches case.
-            hay.contains(needle.as_str())
+            if case { hay.contains(needle.as_str()) } else { hay.to_lowercase().contains(needle.as_str()) }
         }
-        Test::Wildcard { glob, path, .. } => glob.is_match(if *path { &record.path } else { &record.name }),
-        Test::Regex { re, path, .. } => re.is_match(if *path { &record.path } else { &record.name }),
-        Test::Ext(exts) => !record.is_dir && exts.contains(&record.ext),
-        Test::Folder => record.is_dir,
-        Test::File => !record.is_dir,
-        Test::Size(cmp) => !record.is_dir && cmp.matches(record.size.min(i64::MAX as u64) as i64),
-        Test::Modified(cmp) => cmp.matches(record.modified),
+        // The wildcard and the regular expression were compiled with the same case rule, so they
+        // take the text as typed.
+        Test::Wildcard { glob, path, .. } => glob.is_match(if *path { row.path } else { row.name }),
+        Test::Regex { re, path, .. } => re.is_match(if *path { row.path } else { row.name }),
+        Test::Ext(exts) => !row.is_dir && exts.iter().any(|ext| has_extension(row.name, ext)),
+        Test::Folder => row.is_dir,
+        Test::File => !row.is_dir,
+        Test::Size(cmp) => !row.is_dir && cmp.matches(row.size.min(i64::MAX as u64) as i64),
+        Test::Modified(cmp) => cmp.matches(row.modified),
+    }
+}
+
+/// Whether the extension of `name` is `ext`, ignoring case and without allocating. A folder never
+/// has one, however many dots its name has: the caller excludes folders.
+fn has_extension(name: &str, ext: &str) -> bool {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name[dot + 1..].eq_ignore_ascii_case(ext),
+        _ => ext.is_empty(),
     }
 }
 
@@ -323,15 +343,21 @@ mod tests {
     }
 
     /// The parser hands over text that is already lowercased unless the query matches case, so the
-    /// check must not lower-case the needle again (that would break a case-sensitive search).
+    /// check lowercases the row (never the needle) and leaves the text alone when *Match case* is
+    /// on.
     #[test]
-    fn the_record_check_follows_the_parsed_tests() {
-        let record = FileRecord::new(r"C:\Docs\Main.RS", 100, 5, false);
-        let lower = Query::parse("main", SearchOptions::default()).unwrap();
-        let upper = Query::parse("main", SearchOptions { match_case: true, ..SearchOptions::default() }).unwrap();
-        assert!(clause_matches(&lower.clauses()[0], &record, false));
-        assert!(!clause_matches(&upper.clauses()[0], &record, true), "Main.RS does not contain `main`");
+    fn the_row_check_follows_the_parsed_tests() {
+        let mixed = Row { name: "MAIN.RS", path: r"C:\Docs\MAIN.RS", is_dir: false, size: 100, modified: 5 };
+        let insensitive = Query::parse("main", SearchOptions::default()).unwrap();
+        let sensitive = Query::parse("main", SearchOptions { match_case: true, ..SearchOptions::default() }).unwrap();
+        assert!(clause_matches(&insensitive.clauses()[0], &mixed, false), "case-insensitive matches MAIN.RS");
+        assert!(!clause_matches(&sensitive.clauses()[0], &mixed, true), "MAIN.RS does not contain `main`");
         let negated = Query::parse("!main", SearchOptions::default()).unwrap();
-        assert!(!clause_matches(&negated.clauses()[0], &record, false), "`!main` excludes it");
+        assert!(!clause_matches(&negated.clauses()[0], &mixed, false), "`!main` excludes it");
+        // `folder:x` is the type test ANDed with the term, both inside the one clause.
+        let folder = Row { name: "docs", path: r"c:\docs", is_dir: true, size: 0, modified: 0 };
+        let folders = Query::parse("folder:docs", SearchOptions::default()).unwrap();
+        assert!(clause_matches(&folders.clauses()[0], &folder, false));
+        assert!(!clause_matches(&folders.clauses()[0], &mixed, false), "a file is not a folder");
     }
 }
