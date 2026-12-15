@@ -18,7 +18,9 @@ use tantivy::schema::{
 /// query time, so the engine refuses to guess.
 ///
 /// 2: the document store is compressed (LZ4), decided when the index is created.
-pub const SCHEMA_VERSION: u32 = 2;
+/// 3: `path` is stored only and `name` indexed only; the name and the extension are derived from
+///    the path, and an upsert keys on `path_lower`.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// The handles of the schema's fields.
 #[derive(Clone, Copy, Debug)]
@@ -64,21 +66,26 @@ impl Fields {
 }
 
 /// The schema of a drive index: see [`Fields`] for what each field is for.
+///
+/// Two fields are deliberately *not* indexed or stored beyond what a query needs:
+/// - `path` is **stored only**. Indexing it would add a term dictionary of one unique long string
+///   per document (~30 MiB per million files) to serve two things the cheaper `path_lower` already
+///   answers: the upsert key and case-insensitive path matching.
+/// - `name` is **indexed only**. It is the gram index, and the name itself is the last component of
+///   the stored path, so storing it as well would duplicate ~26 MiB per million files.
 pub fn build_schema() -> (Schema, Fields) {
     let mut b = Schema::builder();
-    let path = b.add_text_field("path", STRING | STORED);
+    let path = b.add_text_field("path", STORED);
     let path_lower = b.add_text_field("path_lower", STRING | FAST);
     let name = b.add_text_field(
         "name",
-        TextOptions::default()
-            .set_stored()
-            .set_indexing_options(
-                TextFieldIndexing::default()
-                    .set_tokenizer(NAME_TOKENIZER)
-                    // No positions: a needle's grams only select candidates, and the name itself
-                    // confirms the match, so adjacency is never asked of the index.
-                    .set_index_option(IndexRecordOption::Basic),
-            ),
+        TextOptions::default().set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer(NAME_TOKENIZER)
+                // No positions: a needle's grams only select candidates, and the name itself
+                // confirms the match, so adjacency is never asked of the index.
+                .set_index_option(IndexRecordOption::Basic),
+        ),
     );
     let name_lower = b.add_text_field("name_lower", STRING | FAST);
     let name_raw = b.add_text_field("name_raw", STRING);
@@ -133,14 +140,15 @@ impl FileRecord {
         doc
     }
 
-    /// The record a document holds, or `None` when a stored field is missing. Only the stored
-    /// fields are read: `ext`, `name_lower` and `name_raw` are indexed for queries and are not
-    /// kept, so the extension comes from the name.
+    /// The record a document holds, or `None` when a stored field is missing.
+    ///
+    /// The document stores one string — the path — and everything else is a column: the name, the
+    /// extension and the folder flag come back from it, which is why `name` and `name_lower` are
+    /// not stored (they are indexed, for the queries that need them).
     pub fn from_document(doc: &TantivyDocument, f: &Fields) -> Option<FileRecord> {
-        let text = |field: Field| doc.get_first(field).and_then(|v| v.as_str()).map(str::to_string);
-        Some(FileRecord::from_parts(
-            text(f.path)?,
-            text(f.name)?,
+        let path = doc.get_first(f.path).and_then(|v| v.as_str())?;
+        Some(FileRecord::new(
+            path,
             doc.get_first(f.size).and_then(|v| v.as_u64())?,
             doc.get_first(f.modified).and_then(|v| v.as_i64())?,
             doc.get_first(f.is_dir).and_then(|v| v.as_u64())? != 0,

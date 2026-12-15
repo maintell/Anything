@@ -127,7 +127,7 @@ fn translate_test(test: &Test, case: bool, fields: &Fields) -> Option<(Box<dyn T
             if pattern.chars().all(|c| c == '*') {
                 return None;
             }
-            let field = name_or_path(*path, case, fields);
+            let field = pattern_field(*path, case, fields)?;
             (regex_query(glob_pattern(pattern, case), field).ok()?, true)
         }
         // Tantivy's automaton refuses `^` and `$` with an error, and answers some patterns it
@@ -166,14 +166,18 @@ fn translate_test(test: &Test, case: bool, fields: &Fields) -> Option<(Box<dyn T
     })
 }
 
-/// The field a name-or-path pattern is matched against: the path for a path test, and the name as
-/// typed for a case-sensitive one, since the lowercased fields cannot answer that.
-fn name_or_path(path: bool, case: bool, fields: &Fields) -> Field {
+/// The field a name-or-path pattern is matched against, or `None` when no field can answer it.
+///
+/// Three cases work from a term dictionary: a name (as typed, through `name_raw`, or lowercased
+/// through `name_lower`) and a lowercased path (through `path_lower`). A path **as typed** has no
+/// indexed field — `path` is stored only, because a term dictionary of one unique long string per
+/// file costs ~30 MiB per million files — so that one is decided by a per-document check.
+fn pattern_field(path: bool, case: bool, fields: &Fields) -> Option<Field> {
     match (path, case) {
-        (true, true) => fields.path,
-        (true, false) => fields.path_lower,
-        (false, true) => fields.name_raw,
-        (false, false) => fields.name_lower,
+        (true, true) => None,
+        (true, false) => Some(fields.path_lower),
+        (false, true) => Some(fields.name_raw),
+        (false, false) => Some(fields.name_lower),
     }
 }
 
@@ -181,7 +185,8 @@ fn name_or_path(path: bool, case: bool, fields: &Fields) -> Field {
 /// otherwise (and when the case has to be preserved, since the gram index is lowercased).
 fn text_query(needle: &str, path: bool, case: bool, fields: &Fields) -> Option<(Box<dyn TantivyQuery>, bool)> {
     if path {
-        return Some((regex_query(substring_pattern(needle, case), name_or_path(true, case, fields)).ok()?, true));
+        let field = pattern_field(true, case, fields)?;
+        return Some((regex_query(substring_pattern(needle, case), field).ok()?, true));
     }
     if case {
         return Some((regex_query(format!(".*{}.*", regex::escape(needle)), fields.name_raw).ok()?, true));

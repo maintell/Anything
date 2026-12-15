@@ -171,6 +171,11 @@ fn run(
 }
 
 /// Applies the buffered changes and commits them, if there are any.
+///
+/// The upsert key is `path_lower`, not `path`: `path` is stored only (indexing it would cost a term
+/// dictionary of one unique long string per file), and `path_lower` is indexed anyway for path
+/// queries. It is unique on a case-insensitive volume, which is what NTFS is; on a case-sensitive
+/// one two names that differ only in case would share a key.
 fn commit(writer: &mut IndexWriter<TantivyDocument>, fields: &Fields, buffer: &mut Vec<Change>) -> tantivy::Result<()> {
     if buffer.is_empty() {
         return Ok(());
@@ -178,11 +183,11 @@ fn commit(writer: &mut IndexWriter<TantivyDocument>, fields: &Fields, buffer: &m
     for change in buffer.drain(..) {
         match change {
             Change::Upsert(record) => {
-                writer.delete_term(Term::from_field_text(fields.path, &record.path));
+                writer.delete_term(Term::from_field_text(fields.path_lower, &record.path.to_lowercase()));
                 writer.add_document(record.to_document(fields))?;
             }
             Change::Remove { path } => {
-                writer.delete_term(Term::from_field_text(fields.path, &path));
+                writer.delete_term(Term::from_field_text(fields.path_lower, &path.to_lowercase()));
             }
         }
     }

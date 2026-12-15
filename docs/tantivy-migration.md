@@ -78,8 +78,8 @@ creates it when it is missing, so a drive can be rebuilt and dropped independent
 
 | Field | Type | Why |
 | --- | --- | --- |
-| `path` | `STRING \| STORED` | unique key: exact `delete_term` on upsert, and the value the UI renders (`STRING` keeps the typed case, so a case-sensitive path search can be answered from the term dictionary) |
-| `path_lower` | `STRING \| FAST` | case-insensitive path search, and the Path sort column |
+| `path` | `STORED` | the value the UI renders. Stored, **not indexed**: one unique long string per file would add a term dictionary of ~30 MiB per million files, and `path_lower` already answers the upsert key and case-insensitive path matching |
+| `path_lower` | `STRING \| FAST` | the upsert key, case-insensitive path search, and the Path sort column |
 | `name` | `TEXT \| STORED`, tokenizer `name_ngram` | the trigrams that answer substrings |
 | `name_lower` | `STRING \| FAST` | whole-name match for needles shorter than 3 characters, and the Name sort column |
 | `name_raw` | `STRING` | the same for *Match case* |
@@ -150,11 +150,11 @@ on this machine vary by ±20 % between runs, so the shapes matter more than the 
 | Private bytes, the index held | +121.8 MiB (123.1 MiB in total) | **+4.4 MiB** over that same 123.1 MiB |
 | Peak private bytes while building | — | 294.9 MiB (see below) |
 | Working set, the index held | 107.1 MiB | 112.0 MiB (the writer is dropped before this is read) |
-| Index on disk | 123.1 MiB snapshot | **235.6 MiB** (≈230 B/entry) |
+| Index on disk | 123.1 MiB snapshot | **192.9 MiB** (≈197 B/entry) |
 | After 30 queries | — | private 157.2 MiB (+34.1 MiB), working set 340.6 MiB |
 
 The heap goal is met and then some: the engine holds 4 MiB instead of 122 MiB, because the entries
-are in mapped segment files. The price is the disk (1.9× the heap it replaces, see below) and the
+are in mapped segment files. The price is the disk (1.6× the heap it replaces, see below) and the
 peak the
 build itself reaches.
 
@@ -232,7 +232,7 @@ The same volume with other settings, one run each:
 | --- | --- | --- | --- | --- | --- |
 | 1 × 15 MB, merging (the first version) | 15 MB | 324.8 s (451.8 s on a busier machine) | 3 156 | 169.7 MiB | 331.1 MiB |
 | 1 × 128 MB, no merging | 128 MB | 25.8 s | 39 700 | — | 327.6 MiB |
-| 2 × 64 MB, no merging (**the default now**) | 128 MB | 22.9-26.2 s | 39 000-44 800 | 294.6 MiB | 334.8 MiB |
+| 2 × 64 MB, no merging (**the default now**) | 128 MB | 22.9-27.8 s | 37 000-44 800 | 294.6 MiB | 192.9-235.6 MiB |
 | 2 × 128 MB, no merging | 256 MB | 19.7 s | 52 161 | 449.0 MiB | 328.8 MiB |
 | 4 × 128 MB, no merging | 512 MB | 16.6 s | 61 696 | 761.8 MiB | 332.2 MiB |
 
@@ -265,39 +265,42 @@ The benchmark prints the per-component, per-field breakdown (`print_space_breakd
 change can be aimed at the part that actually costs. On the million-file volume, before and after
 compressing the document store:
 
-| component | field | uncompressed | with LZ4 |
-| --- | --- | --- | --- |
-| store | `path` + `name` | 178.9 MiB | **78.3 MiB** |
-| fast field | `path_lower` | 29.4 MiB | 29.4 MiB |
-| term dictionary | `path` | 27.6 MiB | 27.6 MiB |
-| term dictionary | `path_lower` | 27.6 MiB | 27.6 MiB |
-| postings | `name` (the 3-grams) | 18.7 MiB | 19.3 MiB |
-| fast field | `name_lower` | 11.7 MiB | 11.8 MiB |
-| term dictionary | `name_lower` | 9.6 MiB | 9.8 MiB |
-| term dictionary | `name_raw` | 9.6 MiB | 9.8 MiB |
-| fieldnorms | seven fields | 7.0 MiB | 7.0 MiB |
-| everything else | | ~21 MiB | ~21 MiB |
-| **total** | | **334.8 MiB** | **235.6 MiB** |
+| component | field | uncompressed | with LZ4 | and now |
+| --- | --- | --- | --- | --- |
+| store | the path (and, before, the name) | 178.9 MiB | 78.3 MiB | **68.0 MiB** |
+| fast field | `path_lower` | 29.4 MiB | 29.4 MiB | 28.8 MiB |
+| term dictionary | `path` | 27.6 MiB | 27.6 MiB | — |
+| term dictionary | `path_lower` | 27.6 MiB | 27.6 MiB | 26.7 MiB |
+| postings | `name` (the 3-grams) | 18.7 MiB | 19.3 MiB | 19.3 MiB |
+| fast field | `name_lower` | 11.7 MiB | 11.8 MiB | 11.8 MiB |
+| term dictionary | `name_lower` | 9.6 MiB | 9.8 MiB | 9.8 MiB |
+| term dictionary | `name_raw` | 9.6 MiB | 9.8 MiB | 9.8 MiB |
+| fieldnorms | seven fields | 7.0 MiB | 7.0 MiB | 7.0 MiB |
+| everything else | | ~21 MiB | ~21 MiB | ~10 MiB |
+| **total** | | **334.8 MiB** | **235.6 MiB** | **192.9 MiB** |
 
 Two things were surprising. The **document store was more than half of the index** — the 3-gram
-postings, which the design worried about, are 8 %. And compressing the store (LZ4, the default once
+postings, which the design worried about, are 10 %. And compressing the store (LZ4, the default once
 Tantivy's `lz4-compression` feature is on) takes the whole index down 30 % with no measurable change
 in build time (23.3 s) or peak memory (295.7 MiB).
 
-What is left, biggest first. Only the third row is free of a behaviour change:
+The column marked *and now* is after the two changes that cost nothing in behaviour: `path` is
+stored but not indexed (a term dictionary of one unique long string per file, 30.3 MiB, for queries
+`path_lower` already answers), and `name` is not stored (it is the last component of the path). A
+million files went from 334.8 to 192.9 MiB, 42 %, with the queries unchanged.
+
+What is left, all of it at a price in behaviour:
 
 | lever | saves | costs |
 | --- | --- | --- |
-| stop indexing `path`, keep it stored | 30.3 MiB | the upsert key has to move to `path_lower`, which is unique only on a case-insensitive volume (fine on NTFS, not on Linux/macOS) |
-| stop indexing `path_lower`, keep the fast field | 30.3 MiB | a path substring becomes a scan with a per-document check |
-| store `path` only, derive `name` from it | ~26 MiB | nothing: `name` is the last component of `path` |
-| drop `name_raw` | 12.5 MiB | *Match case* substrings become a scan with a check |
-| stop indexing `name_lower`, keep the fast field | 12.5 MiB | needles of one or two characters become a scan |
+| stop indexing `path_lower`, keep the fast field | 29.5 MiB | a path substring becomes a scan with a per-document check |
+| drop `name_raw` | 12.6 MiB | *Match case* substrings become a scan with a check |
+| stop indexing `name_lower`, keep the fast field | 12.6 MiB | needles of one or two characters become a scan |
 
-The free one takes a million files to about 210 MiB; all of them reach 130-150 MiB at the price of
-four scans that the in-memory engine would also do for those queries.
+All three would reach about 140 MiB, at the price of three scans that the in-memory engine would
+also do for those queries.
 
-**The index is 1.9× the heap it replaces.** 235.6 MiB on disk against 123.1 MiB of heap per million
+**The index is 1.6× the heap it replaces.** 192.9 MiB on disk against 123.1 MiB of heap per million
 entries, and 341 MiB of working set once every page has been touched. Disk is the cheaper resource
 here, but it is per drive, it is written on every rebuild, and it is what a user on a slow disk or
 with an antivirus that scans new files will feel.
@@ -325,18 +328,24 @@ The root is worth choosing rather than inheriting, for three reasons:
 
 Measured on the machine this was developed on — four volumes, 16.7 M entries:
 
-| volume | entries | medium | index at 230 B/entry |
+| volume | entries | medium | index at 197 B/entry |
 | --- | --- | --- | --- |
-| `C:` | 2.72 M | NVMe SSD, 11.1 GB free | 0.58 GiB |
-| `D:` | 2.38 M | SATA SSD, 2.3 GB free | 0.51 GiB |
-| `E:` | 4.80 M | the same SATA SSD, 51.3 GB free | 1.03 GiB |
-| `F:` | 6.84 M | 1 TB HDD, 21.7 GB free | 1.47 GiB |
-| total | 16.7 M | | **3.59 GiB** |
+| `C:` | 2.72 M | NVMe SSD, 11.1 GB free | 0.50 GiB |
+| `D:` | 2.38 M | SATA SSD, 2.3 GB free | 0.44 GiB |
+| `E:` | 4.80 M | the same SATA SSD, 51.3 GB free | 0.88 GiB |
+| `F:` | 6.84 M | 1 TB HDD, 21.7 GB free | 1.26 GiB |
+| total | 16.7 M | | **3.07 GiB** |
 
 That answers "one index per partition?" with *no*: all four belong on `E:`. It is an SSD with room,
 `D:` shares its device and has 1.5 % free, `C:` is the system volume at 4.8 %, and `F:`'s index on
-its HDD would pay a seek per page fault. Storing only `path` (§6) would take the total to about
-3.2 GiB.
+its HDD would pay a seek per page fault.
+
+`tantivy_engine::location` is how the app decides this at run time: the root is the `index_root`
+setting, a blank setting means `recommended_root()` — `.anything` on the fixed volume with the most
+free space — and `migrate(from, to)` moves every `<drive>/` directory to a new root (rename on one
+volume, copy and delete across volumes), which is what the *Move it here* button in Settings calls
+on a worker thread. A volume directory already present at the target is left alone: two indexes of
+one volume cannot be merged, and the newer one wins.
 
 **Version upgrades and rebuilds.** `SearchEngine::open` decides between three cases:
 

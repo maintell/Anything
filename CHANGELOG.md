@@ -9,10 +9,17 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 
 - The index compresses its document store with LZ4 (Tantivy's `lz4-compression` feature, on by
-  default once enabled). On a million files that takes the store from 179 MiB to 78 MiB and the whole
-  index from 335 MiB to 236 MiB, with no measurable change in build time or peak memory.
-  `SCHEMA_VERSION` is now 2, so an index written by an earlier build is dropped and rebuilt.
+  default once enabled), and stores only the path: the name is the last component of it, and `path`
+  is no longer indexed (a term dictionary of one unique long string per file cost ~30 MiB per
+  million files, for queries the lowercase path already answers). On a million files the index goes
+  from 335 MiB to 193 MiB — 42 % — with no measurable change in build time or peak memory.
+  `SCHEMA_VERSION` is now 3, so an index written by an earlier build is dropped and rebuilt.
   `docs/tantivy-migration.md` §6 prints the per-field breakdown and lists what is left to save.
+- **Index location setting.** The search index is written under one root, `.anything` on the fixed
+  volume with the most free space by default (Settings → Index location shows which), and can be
+  moved to another volume from there: the volume directories are copied over and the old ones
+  deleted, on a worker thread. On a four-volume machine with 16.7 M files that is 3.07 GiB in one
+  place instead of an index per drive.
 
 ## [0.3.0] - 2026-12-15
 
