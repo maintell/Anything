@@ -65,6 +65,12 @@ All notable changes to this project are documented here. The format follows
 - The package and GitHub repository descriptions name Windows, Linux and macOS, and the repository
   has the topics `linux`, `macos`, `cross-platform`, `egui` and `everything`. The package has
   crates.io keywords and categories.
+- `tantivy_engine`: a disk-backed index for one drive — memory-mapped segments, one directory per
+  volume (`index-tantivy/<drive>/`), 3-character grams for substring search, the existing query
+  language translated into Tantivy queries, and a paged `SearchEngine` that returns one page plus
+  the total count. Step 1 only: covered by unit tests and a differential test against the in-memory
+  engine, and not yet used by the UI (`docs/tantivy-migration.md`).
+- `tantivy` 0.27, memory-mapped and without stemmers or language packs.
 
 ### Changed
 

@@ -58,7 +58,7 @@ pub struct Hit {
 // ─── Query parsing ──────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug)]
-enum Cmp {
+pub(crate) enum Cmp {
     Lt(i64),
     Le(i64),
     Gt(i64),
@@ -68,7 +68,7 @@ enum Cmp {
 }
 
 impl Cmp {
-    fn matches(self, v: i64) -> bool {
+    pub(crate) fn matches(self, v: i64) -> bool {
         match self {
             Cmp::Lt(x) => v < x,
             Cmp::Le(x) => v <= x,
@@ -77,11 +77,16 @@ impl Cmp {
             Cmp::Range(lo, hi) => v >= lo && v < hi,
         }
     }
+
 }
 
-enum Test {
-    Text { finder: memmem::Finder<'static>, path: bool },
-    Wildcard { glob: GlobMatcher, path: bool },
+/// One test of the query language. The compiled matcher is what [`Query::test`] runs over the
+/// in-memory index; `needle` and `pattern` keep the text it was built from so that another engine
+/// (`crate::tantivy_engine`) can translate the same query without parsing it again. The two must
+/// never disagree: `needle` is already lowercased unless the query matches case.
+pub(crate) enum Test {
+    Text { needle: String, finder: memmem::Finder<'static>, path: bool },
+    Wildcard { pattern: String, glob: GlobMatcher, path: bool },
     Regex { re: Regex, path: bool },
     Ext(Vec<String>),
     Folder,
@@ -91,17 +96,29 @@ enum Test {
 }
 
 /// One search term: matches when any alternative matches (`a|b`), inverted by `!`.
-struct Clause {
-    alts: Vec<Test>,
+pub(crate) struct Clause {
+    pub(crate) alts: Vec<Test>,
     /// The `file:`/`folder:` in front of the term: only entries of that type match, so `!` in
     /// front of `folder:tmp` excludes folders containing `tmp` and keeps everything else.
-    kind: Option<Test>,
-    negate: bool,
+    pub(crate) kind: Option<Test>,
+    pub(crate) negate: bool,
 }
 
 pub struct Query {
     clauses: Vec<Clause>,
     case: bool,
+}
+
+impl Query {
+    /// The parsed clauses, for a translation into another engine's query.
+    pub(crate) fn clauses(&self) -> &[Clause] {
+        &self.clauses
+    }
+
+    /// Whether the query was parsed to match case, which the lowercased indexes cannot answer.
+    pub(crate) fn case_sensitive(&self) -> bool {
+        self.case
+    }
 }
 
 impl Query {
@@ -269,7 +286,7 @@ fn plain_test(text: &str, path: bool, case: bool) -> Result<Test, String> {
             .build()
             .map_err(|e| short_error(&e.to_string()))?
             .compile_matcher();
-        return Ok(Test::Wildcard { glob, path });
+        return Ok(Test::Wildcard { pattern: normalized, glob, path });
     }
     Ok(text_test(&normalized, path, case))
 }
@@ -277,7 +294,7 @@ fn plain_test(text: &str, path: bool, case: bool) -> Result<Test, String> {
 fn text_test(text: &str, path: bool, case: bool) -> Test {
     let needle = if case { text.to_string() } else { text.to_lowercase() };
     let path = path || needle.contains(SEP);
-    Test::Text { finder: memmem::Finder::new(needle.as_bytes()).into_owned(), path }
+    Test::Text { finder: memmem::Finder::new(needle.as_bytes()).into_owned(), needle, path }
 }
 
 fn parse_size_cmp(value: &str) -> Result<Cmp, String> {
@@ -478,7 +495,7 @@ impl Query {
 
     fn test(&self, test: &Test, v: &VolumeIndex, idx: u32, scratch: &mut Scratch) -> bool {
         match test {
-            Test::Text { finder, path } => {
+            Test::Text { finder, path, .. } => {
                 let hay = if *path {
                     scratch.path(v, idx, !self.case)
                 } else if self.case {
@@ -488,7 +505,7 @@ impl Query {
                 };
                 finder.find(hay.as_bytes()).is_some()
             }
-            Test::Wildcard { glob, path } => {
+            Test::Wildcard { glob, path, .. } => {
                 if *path {
                     glob.is_match(scratch.path(v, idx, false))
                 } else {

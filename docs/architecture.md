@@ -11,6 +11,7 @@
 | `src/walk.rs` | Parallel directory walk (fallback, no admin) |
 | `src/indexer.rs` | Drive discovery and background (re)indexing per drive |
 | `src/search.rs` | Query language, parallel filtering, cross-drive merge, background searcher |
+| `src/tantivy_engine/` | Disk-backed index (Tantivy) for one drive: schema, trigram tokenizer, batch writer, query translation, paged search — see below |
 | `src/quick_bar.rs` | The quick search bar: its window, its own searcher, launcher-style ranking of the hits |
 | `src/hotkey.rs` | Hotkey parsing; the background thread with the global hotkey and the tray icon |
 | `src/preview.rs` | Preview content (bounded image decoding) and inline editing (encoding, line endings, conflicts, save backups and their cleanup) |
@@ -34,6 +35,24 @@ so the cost stays linear in depth; this matches full-path text order except wher
 name is a prefix of another's (`a` and `a b`).
 
 Folder sizes are the sum of all files below them, propagated up the parent chain after building.
+
+### Disk-backed engine (step 1, not wired into the UI)
+
+`src/tantivy_engine/` is a second index implementation, exercised by its own tests and the
+differential test that compares its answers with `search.rs`: one Tantivy index directory per
+volume (`<data dir>/index-tantivy/<drive>/`, memory-mapped segments, so the entries never sit in the
+heap), the same query language translated into Tantivy queries, and a paged
+`SearchEngine::search` that returns one page plus the total count instead of a whole-volume `Vec`.
+Name substrings are answered by 3-character grams indexed without positions, with the needle
+confirmed on the name; every other `Test` becomes a term, range or whole-term automaton query.
+
+A directory records the schema version it was written under (`anything-schema` next to the
+segments). `SearchEngine::open` wipes and rebuilds a directory whose version differs from
+`SCHEMA_VERSION`, so changing the schema is a version bump, not a migration — a rebuild is the only
+thing the cache has to survive, exactly as with `VolumeIndex`'s snapshot.
+
+The app still reads `VolumeIndex`. `docs/tantivy-migration.md` has the diagnosis, the design
+decisions and the measured trade-offs.
 
 ## Indexing
 

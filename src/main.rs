@@ -12,6 +12,7 @@ mod mft_helper;
 mod preview;
 mod quick_bar;
 mod search;
+mod tantivy_engine;
 mod util;
 mod walk;
 

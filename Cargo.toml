@@ -23,6 +23,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 memchr = "2.8"
 raw-window-handle = "0.6"
 regex = "1.11"
+tantivy = { version = "0.27.0", default-features = false, features = ["mmap"] }
 
 # The Win32 calls are made on Windows only.
 [target.'cfg(windows)'.dependencies]
@@ -38,6 +39,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Ioctl",
     "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
