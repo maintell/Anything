@@ -30,7 +30,7 @@ mod tokenizer;
 mod writer;
 
 pub use engine::{BUILD_MEMORY_PER_THREAD, BuildConfig, Page, SearchEngine, WRITER_MEMORY_BUDGET};
-pub use location::{migrate, recommended_root, resolve, volume_dir};
+pub use location::{clear, drive_in_use, migrate, recommended_drive, resolve, root_for, volume_dir};
 pub use query::translate;
 pub use schema::{FileRecord, Fields, SCHEMA_VERSION, build_schema};
 pub use tokenizer::{MIN_GRAM, NAME_TOKENIZER};

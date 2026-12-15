@@ -15,11 +15,14 @@ All notable changes to this project are documented here. The format follows
   from 335 MiB to 193 MiB — 42 % — with no measurable change in build time or peak memory.
   `SCHEMA_VERSION` is now 3, so an index written by an earlier build is dropped and rebuilt.
   `docs/tantivy-migration.md` §6 prints the per-field breakdown and lists what is left to save.
-- **Index location setting.** The search index is written under one root, `.anything` on the fixed
-  volume with the most free space by default (Settings → Index location shows which), and can be
-  moved to another volume from there: the volume directories are copied over and the old ones
-  deleted, on a worker thread. On a four-volume machine with 16.7 M files that is 3.07 GiB in one
-  place instead of an index per drive.
+- **Index location setting.** The search index lives in `.anything` at the root of one volume, one
+  directory per indexed volume (`E:\.anything\C`, `E:\.anything\D`, …), and Settings → Index location
+  picks the volume: the folder inside it is not a setting, so there is one place to look and nothing
+  to type. It starts on the fixed volume with the most free space, each volume is listed with the
+  space it has left, and choosing one moves the indexes there on a worker thread (the volume
+  directories are copied over and the old ones deleted). On a four-volume machine with 16.7 M files
+  that is 3.07 GiB in one place instead of an index per drive. The old cache path line is gone from
+  Settings, and *Delete the indexes* now clears both that old cache directory and `.anything`.
 
 ## [0.3.0] - 2026-12-15
 

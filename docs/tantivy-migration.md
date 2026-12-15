@@ -73,7 +73,8 @@ From `src/search.rs` and the UI, a replacement has to reproduce:
 
 ## 4. Engine design as built (`src/tantivy_engine/`)
 
-One index directory **per volume**, `<data dir>/index-tantivy/<drive>/`; `SearchEngine::open`
+One index directory **per volume**, `<index root>/<drive>/`, where the root is `X:\.anything` on the
+volume named by the `index_drive` setting (§7); `SearchEngine::open`
 creates it when it is missing, so a drive can be rebuilt and dropped independently:
 
 | Field | Type | Why |
@@ -308,13 +309,15 @@ with an antivirus that scans new files will feel.
 
 ## 7. Operating the index
 
-**Where it lives.** `<index root>/<drive>/`, one directory per volume: `C/`, `D/` … The default root
-is the data dir the app already uses for its cache (`%LOCALAPPDATA%\Anything` on Windows,
-`$XDG_CACHE_HOME/anything` on Linux, `~/Library/Caches/Anything` on macOS), under `index-tantivy`.
-Each directory holds ordinary Tantivy segments plus one small file, `anything-schema`, containing
-`SCHEMA_VERSION`.
+**Where it lives.** `.anything` at the root of one volume, one directory per indexed volume:
+`E:\.anything\C`, `E:\.anything\D` … Each directory holds ordinary Tantivy segments plus one small
+file, `anything-schema`, containing `SCHEMA_VERSION`.
 
-The root is worth choosing rather than inheriting, for three reasons:
+The setting is a volume, not a path: `index_drive` holds one letter and `location::root_for` turns it
+into `X:\.anything`. Nothing else about the location is configurable, so there is one place to look,
+one place to move and nothing to type. It starts on the fixed volume with the most free space.
+
+Choosing the volume by hand matters for three reasons:
 
 - **Queries read the index, not the volume.** A page fault on an SSD is ~0.1 ms; the same fault on a
   spinning disk is 5-10 ms, and a query touches many pages. Indexing a drive whose files live on an
@@ -322,9 +325,10 @@ The root is worth choosing rather than inheriting, for three reasons:
 - **The index is relocatable.** Tantivy names its segment files relative to the directory and
   `anything-schema` is a plain number, so a whole `<drive>/` directory can be moved and opened
   elsewhere — worth knowing before laying 5 GB of indexes on a volume that is nearly full.
-- **The directory must be excluded from the index.** If it sits inside an indexed volume it is
-  itself an entry, and every rebuild rewrites the segment files it contains: the walk and the MFT
-  reader have to skip it, the same way they skip `$Recycle.Bin`.
+- **The directory must be excluded from the index.** Choosing a volume puts its index inside that
+  volume (`E:\.anything` on `E:`, which is also where `C:`'s index goes), so it is itself an entry,
+  and every rebuild rewrites the segment files it contains: the walk and the MFT reader have to skip
+  it, the same way they skip `$Recycle.Bin`.
 
 Measured on the machine this was developed on — four volumes, 16.7 M entries:
 
@@ -340,12 +344,17 @@ That answers "one index per partition?" with *no*: all four belong on `E:`. It i
 `D:` shares its device and has 1.5 % free, `C:` is the system volume at 4.8 %, and `F:`'s index on
 its HDD would pay a seek per page fault.
 
-`tantivy_engine::location` is how the app decides this at run time: the root is the `index_root`
-setting, a blank setting means `recommended_root()` — `.anything` on the fixed volume with the most
-free space — and `migrate(from, to)` moves every `<drive>/` directory to a new root (rename on one
-volume, copy and delete across volumes), which is what the *Move it here* button in Settings calls
-on a worker thread. A volume directory already present at the target is left alone: two indexes of
-one volume cannot be merged, and the newer one wins.
+`tantivy_engine::location` is how the app decides this at run time: `recommended_drive()` is the
+fixed volume with the most free space, `drive_in_use(configured)` keeps the setting when it names one
+(a volume that fills up is shown, not overruled), and `root_for` turns the letter into
+`X:\.anything`. Picking another volume in Settings calls `migrate(from, to)` on a worker thread: it
+moves every `<drive>/` directory (rename on one volume, copy and delete across volumes). A volume
+directory already present at the target is left alone: two indexes of one volume cannot be merged,
+and the newer one wins. *Delete the indexes* calls `clear(root)`, which removes the volume
+directories and nothing else in `.anything`.
+
+Outside Windows there are no letters to choose between: the one volume is `/`, which a user program
+cannot write to, so `root_for` falls back to the app's data directory under `index-tantivy`.
 
 **Version upgrades and rebuilds.** `SearchEngine::open` decides between three cases:
 

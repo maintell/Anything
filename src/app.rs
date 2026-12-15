@@ -31,8 +31,11 @@ const KEY_QUICK_SEARCH: &str = "quick_search";
 const KEY_HOTKEY: &str = "quick_search_hotkey";
 const KEY_CLOSE_NOTICE_SHOWN: &str = "close_notice_shown";
 const KEY_LANG: &str = "language";
-/// Where the index is written (`tantivy_engine::location`).
-const KEY_INDEX_ROOT: &str = "index_root";
+/// Which volume the index is written on (`tantivy_engine::location`). The folder inside it is not a
+/// setting: it is always `.anything`.
+const KEY_INDEX_DRIVE: &str = "index_drive";
+/// Dropped from the settings file: an earlier build stored a whole path here.
+const KEY_INDEX_ROOT_OLD: &str = "index_root";
 /// Upper end of the "re-index when older than" setting: one week.
 const MAX_AGE_LIMIT_MINUTES: u64 = 10_080;
 /// How long a status message stays in the status bar.
@@ -255,10 +258,8 @@ pub struct AnythingApp {
     /// shares; each waits there for the confirmation.
     editor_resolved: (std::sync::mpsc::Sender<EditorConfirm>, std::sync::mpsc::Receiver<EditorConfirm>),
     excluded: BTreeSet<char>,
-    /// Where the search index is written; empty means "the drive with the most free space".
-    index_root: String,
-    /// What the settings field holds while it is being edited, before "move it here" is pressed.
-    index_root_edit: String,
+    /// The volume the index sits on, as `X:\.anything`. `None` only when no volume has a letter.
+    index_drive: Option<char>,
     max_age_minutes: u64,
     show_settings: bool,
     /// Settings was shown on the last pass, so that closing it, however it happens, is noticed.
@@ -285,8 +286,12 @@ impl AnythingApp {
         let cjk_font = i18n::install_fonts(&cc.egui_ctx, lang);
         let editor = get(KEY_EDITOR).filter(|s| !s.trim().is_empty()).unwrap_or_else(actions::default_editor);
         let excluded: BTreeSet<char> = get(KEY_EXCLUDED).unwrap_or_default().chars().filter(char::is_ascii_uppercase).collect();
-        let index_root = get(KEY_INDEX_ROOT).unwrap_or_default();
-        let index_root_edit = index_root.clone();
+        // Pinned on the first start to the volume the index would have gone to anyway: a setting
+        // that resolves somewhere else on the next start would look for an index that is not there.
+        let index_drive = get(KEY_INDEX_DRIVE)
+            .and_then(|s| s.trim().chars().next())
+            .filter(char::is_ascii_uppercase)
+            .or_else(location::recommended_drive);
         // Clamped like the settings field, so an edited value cannot overflow the duration.
         let max_age_minutes = get(KEY_MAX_AGE).and_then(|s| s.parse().ok()).unwrap_or(60).min(MAX_AGE_LIMIT_MINUTES);
         let show_preview = get(KEY_PREVIEW).is_none_or(|s| s == "1");
@@ -373,8 +378,7 @@ impl AnythingApp {
             shell_errors,
             editor_resolved: std::sync::mpsc::channel(),
             excluded,
-            index_root,
-            index_root_edit,
+            index_drive,
             max_age_minutes,
             show_settings: false,
             settings_shown: false,
@@ -1839,10 +1843,11 @@ fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut open = self.show_settings;
         let mut changed_drives: Vec<(char, bool)> = Vec::new();
         let mut clear_cache = false;
-        // (from, to) of an index move the user asked for, applied after the window is drawn.
-        let mut move_index: Option<(String, String)> = None;
+        // The volume the user picked in the index location list, applied after the window is drawn.
+        let mut move_index: Option<char> = None;
         let (mut quick_toggled, mut hotkey_lost_focus) = (false, false);
         let mut chosen_lang = None;
+        let root = location::resolve(self.index_drive);
         let t = self.t();
         let cjk_font = self.cjk_font;
         egui::Window::new(t.settings)
@@ -1894,32 +1899,27 @@ fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ui.label(t.max_age);
                     ui.add(egui::DragValue::new(&mut self.max_age_minutes).range(0..=MAX_AGE_LIMIT_MINUTES).suffix(t.minutes));
                 });
-                let cache = data_dir().join("index").display().to_string();
-                ui.weak(i18n::fill(t.cache_path, &[("path", &cache)]));
                 if ui.button(t.delete_cached_indexes).clicked() {
                     clear_cache = true;
                 }
-                ui.add_space(6.0);
-                ui.label(t.index_root_help);
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.index_root_edit).desired_width(300.0).hint_text(t.index_root_auto));
-                    if ui.button(t.index_root_recommend).clicked() {
-                        self.index_root_edit = location::recommended_root().display().to_string();
-                    }
-                    // The move copies whole indexes: not while an index is being written, and not
-                    // onto the place they already are.
-                    let differs = self.index_root_edit.trim() != self.index_root.trim();
-                    if ui
-                        .add_enabled(differs && !self.indexer.is_busy(), egui::Button::new(t.index_root_move))
-                        .on_hover_text(t.index_root_move_help)
-                        .clicked()
-                    {
-                        move_index = Some((self.index_root.clone(), self.index_root_edit.clone()));
+                ui.add_space(8.0);
+                // One choice, one click: picking a volume moves the indexes there. The move copies
+                // whole indexes, so it waits for a running index to finish.
+                ui.label(t.index_location);
+                let chosen = location::drive_in_use(self.index_drive);
+                ui.add_enabled_ui(!self.indexer.is_busy(), |ui| {
+                    for d in &self.drives {
+                        let mut label = volume_name(d.letter);
+                        if let Some(free) = location::free_bytes(d.letter) {
+                            label.push_str("  ");
+                            label.push_str(&i18n::fill(t.index_drive_free, &[("size", &format_size(free))]));
+                        }
+                        if ui.radio(chosen == Some(d.letter), label).clicked() && self.index_drive != Some(d.letter) {
+                            move_index = Some(d.letter);
+                        }
                     }
                 });
-                let in_use = location::resolve(Some(&self.index_root)).display().to_string();
-                ui.weak(i18n::fill(t.index_root_now, &[("path", &in_use)]));
-                ui.add_space(10.0);
+                ui.weak(i18n::fill(t.index_location_now, &[("path", &root.display().to_string())]));
 
                 // The hotkey and tray icon exist on Windows only.
                 if cfg!(windows) {
@@ -1980,7 +1980,17 @@ fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
             }
         }
         if clear_cache {
-            match std::fs::remove_dir_all(data_dir().join("index")) {
+            // The in-memory engine kept its caches in the data directory; the disk-backed one keeps
+            // them in `X:\.anything`. Both are dropped, so "delete the indexes" means one thing
+            // whichever engine is reading them. A directory that is not there is not a failure.
+            let legacy = std::fs::remove_dir_all(data_dir().join("index")).or_else(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            });
+            match legacy.and(location::clear(&root).map(|_| ())) {
                 Ok(()) => self.set_status(self.t().cache_deleted),
                 Err(e) => {
                     let message = i18n::fill(self.t().cache_delete_failed, &[("error", &e.to_string())]);
@@ -1988,16 +1998,17 @@ fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
             }
         }
-        if let Some((from, to)) = move_index {
+        if let Some(to) = move_index {
             // The setting is adopted at once; the copy itself may be hundreds of megabytes, so it
             // runs on a worker thread and reports a failure through the usual status line.
-            let from_dir = location::resolve((!from.trim().is_empty()).then_some(from.as_str()));
-            let to_dir = location::resolve(Some(&to));
-            self.index_root = to.trim().to_string();
-            self.index_root_edit = to.trim().to_string();
-            let message = i18n::fill(self.t().index_moving, &[("path", &to_dir.display().to_string())]);
-            self.set_status(message);
-            let _ = self.shell_in_background(ctx, move || location::migrate(&from_dir, &to_dir).map(|_| ()));
+            let from_dir = location::resolve(self.index_drive);
+            let to_dir = location::root_for(to);
+            self.index_drive = Some(to);
+            if from_dir != to_dir {
+                let message = i18n::fill(self.t().index_moving, &[("path", &to_dir.display().to_string())]);
+                self.set_status(message);
+                let _ = self.shell_in_background(ctx, move || location::migrate(&from_dir, &to_dir).map(|_| ()));
+            }
         }
     }
 
@@ -2323,7 +2334,9 @@ impl eframe::App for AnythingApp {
         storage.set_string(KEY_HOTKEY, self.hotkey.to_string());
         storage.set_string(KEY_CLOSE_NOTICE_SHOWN, if self.close_notice_shown { "1" } else { "0" }.into());
         storage.set_string(KEY_LANG, self.lang.tag().into());
-        storage.set_string(KEY_INDEX_ROOT, self.index_root.clone());
+        storage.set_string(KEY_INDEX_DRIVE, self.index_drive.map(String::from).unwrap_or_default());
+        // An earlier build stored a whole path under this name; it means nothing now.
+        storage.remove_string(KEY_INDEX_ROOT_OLD);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

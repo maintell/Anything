@@ -1,15 +1,15 @@
-//! Where the index lives: one root directory, one subdirectory per volume.
+//! Where the index lives: `.anything` at the root of one volume, one directory per indexed volume.
 //!
-//! The root is a setting, not a constant, because the index is written once per volume and read on
-//! every keystroke: on a machine with one fast disk and one slow one it belongs on the fast one, and
-//! on a machine whose volumes are nearly full it belongs on the empty one. By default it is a
-//! `.anything` folder at the root of the fixed volume with the most free space
-//! (`X:\.anything\C`, `X:\.anything\E`, …), falling back to the app's cache directory when no
-//! volume can be asked (anything that is not Windows: `/` is not writable).
+//! The setting is a volume, not a path. An index is read on every keystroke and written once per
+//! volume, so on a machine with one fast disk and one slow one it belongs on the fast one, and on a
+//! machine whose volumes are nearly full it belongs on the empty one. The folder inside that volume
+//! is not a choice: it is always `X:\.anything`, so there is one place to look, one place to move
+//! and nothing to type. `X:\.anything\C` holds the index of `C:`, and so on — each volume's
+//! directory is self-contained, which is what lets [`migrate`] move a whole index to another volume
+//! as a single directory rename (or a copy and delete across volumes).
 //!
-//! [`migrate`] moves an existing root to another volume, which is how the setting can follow the
-//! free space later: each volume's directory is self-contained, so a move is a directory rename
-//! (or a copy and delete across volumes).
+//! When volumes have no letters to name them — anything that is not Windows, where `/` is not
+//! writable for a user program — the index goes to the app's data directory instead.
 
 use crate::index::data_dir;
 use std::fs;
@@ -19,35 +19,75 @@ use std::path::{Path, PathBuf};
 /// The folder at the root of the chosen volume: `X:\.anything`.
 pub const ROOT_DIR_NAME: &str = ".anything";
 
-/// The folder under the app's cache directory, used when no volume can be asked for space.
+/// The folder under the app's data directory, used when volumes have no letters.
 pub const CACHE_DIR_NAME: &str = "index-tantivy";
 
-/// The root the app uses when the setting names none and every volume is unknown.
+/// The directory of the index on `drive`: `X:\.anything`.
+pub fn root_for(drive: char) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(format!("{drive}:\\{ROOT_DIR_NAME}"))
+    } else {
+        default_root()
+    }
+}
+
+/// Where the index goes when no volume can be named by a letter.
 pub fn default_root() -> PathBuf {
     data_dir().join(CACHE_DIR_NAME)
 }
 
-/// The root to use when nothing is configured: `.anything` on the fixed volume with the most free
-/// space, else [`default_root`].
-pub fn recommended_root() -> PathBuf {
-    match roomiest_volume() {
-        Some(letter) => PathBuf::from(format!("{letter}:\\{ROOT_DIR_NAME}")),
-        None => default_root(),
+/// The volume to put the index on when the setting names none: the fixed volume with the most free
+/// space, which is the one that can hold it.
+///
+/// Outside Windows there are no letters to choose between: the one volume is the file system root,
+/// and [`root_for`] puts the index with the app whatever letter says so.
+pub fn recommended_drive() -> Option<char> {
+    if cfg!(windows) {
+        roomiest_volume()
+    } else {
+        crate::indexer::fixed_drives().first().map(|drive| drive.letter)
     }
 }
 
-/// The root in effect: `configured` when it names a directory, else [`recommended_root`]. A blank
-/// or whitespace-only setting means "choose for me", which is what the settings window shows.
-pub fn resolve(configured: Option<&str>) -> PathBuf {
-    match configured.map(str::trim).filter(|path| !path.is_empty()) {
-        Some(path) => PathBuf::from(path),
-        None => recommended_root(),
+/// The volume the index actually goes on: the setting when it names one, else
+/// [`recommended_drive`]. A chosen volume is kept even when it has little room left — the setting
+/// is the user's, and the settings window shows the free space rather than overruling them.
+pub fn drive_in_use(configured: Option<char>) -> Option<char> {
+    configured.or_else(recommended_drive)
+}
+
+/// The root directory of the indexes in effect.
+pub fn resolve(configured: Option<char>) -> PathBuf {
+    match drive_in_use(configured) {
+        Some(drive) => root_for(drive),
+        None => default_root(),
     }
 }
 
 /// The directory of one volume's index: `<root>/C`, `<root>/D`, …
 pub fn volume_dir(root: &Path, letter: char) -> PathBuf {
-    root.join(letter.to_string())
+    // Outside Windows the one volume's letter is `/`, which is not a name a folder can have: joining
+    // it would reset the path to the file system root rather than add a directory below it.
+    if letter.is_ascii_alphanumeric() {
+        root.join(letter.to_string())
+    } else {
+        root.join("root")
+    }
+}
+
+/// Deletes every volume directory under `root` and returns their names, which is how the indexes are
+/// thrown away and rebuilt. A missing `root` deletes nothing, and anything that is not one of our
+/// volume directories is left where it is.
+pub fn clear(root: &Path) -> io::Result<Vec<String>> {
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    let mut removed = Vec::new();
+    for (name, path) in volume_dirs(root)? {
+        fs::remove_dir_all(&path)?;
+        removed.push(name);
+    }
+    Ok(removed)
 }
 
 /// Moves every volume directory in `from` into `to` and returns the volumes that moved.
@@ -56,31 +96,35 @@ pub fn volume_dir(root: &Path, letter: char) -> PathBuf {
 /// be merged, and the one already in place is the one that was written later. A missing `from` is
 /// an empty move, not an error, so the setting can name a root that does not exist yet.
 pub fn migrate(from: &Path, to: &Path) -> io::Result<Vec<String>> {
-    if !from.exists() {
-        return Ok(Vec::new());
-    }
-    if same_dir(from, to) {
+    if !from.exists() || same_dir(from, to) {
         return Ok(Vec::new());
     }
     fs::create_dir_all(to)?;
     let mut moved = Vec::new();
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        // Only our own volume directories: one capital letter, nothing else.
-        let mut chars = name.chars();
-        let is_volume = matches!((chars.next(), chars.next()), (Some(c), None) if c.is_ascii_uppercase());
-        if !is_volume || !entry.file_type()?.is_dir() {
-            continue;
-        }
+    for (name, path) in volume_dirs(from)? {
         let target = to.join(&name);
         if target.exists() {
             continue;
         }
-        move_dir(&entry.path(), &target)?;
+        move_dir(&path, &target)?;
         moved.push(name);
     }
     Ok(moved)
+}
+
+/// The directories of ours in `dir`, with their names: one capital letter, and a directory.
+fn volume_dirs(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let mut chars = name.chars();
+        let is_volume = matches!((chars.next(), chars.next()), (Some(c), None) if c.is_ascii_uppercase());
+        if is_volume && entry.file_type()?.is_dir() {
+            found.push((name, entry.path()));
+        }
+    }
+    Ok(found)
 }
 
 /// Whether two paths name the same directory, as far as that can be told without both existing.
@@ -178,13 +222,52 @@ mod tests {
         let root = PathBuf::from(r"D:\x\index");
         assert_eq!(volume_dir(&root, 'C'), root.join("C"));
         assert_eq!(volume_dir(&root, 'F'), PathBuf::from(r"D:\x\index\F"));
+        // `/` is the one-volume letter outside Windows and a path, not a name: joining it would
+        // reset the root instead of adding a directory under it.
+        assert_eq!(volume_dir(&root, '/'), root.join("root"));
+    }
+
+    /// The setting is a volume, so the folder inside it is fixed — that is the whole point of not
+    /// letting a path be typed in.
+    #[cfg(windows)]
+    #[test]
+    fn the_index_goes_in_dot_anything_on_the_chosen_volume() {
+        assert_eq!(root_for('E'), PathBuf::from(r"E:\.anything"));
+        assert_eq!(root_for('C'), PathBuf::from(r"C:\.anything"));
+        assert_eq!(resolve(Some('D')), PathBuf::from(r"D:\.anything"));
     }
 
     #[test]
-    fn an_empty_setting_means_choose_one() {
-        assert_eq!(resolve(None), recommended_root());
-        assert_eq!(resolve(Some("   ")), recommended_root());
-        assert_eq!(resolve(Some(r"D:\somewhere")), PathBuf::from(r"D:\somewhere"));
+    fn a_chosen_volume_is_kept_and_nothing_chosen_means_the_emptiest() {
+        assert_eq!(drive_in_use(Some('D')), Some('D'));
+        assert_eq!(drive_in_use(None), recommended_drive());
+        // Whatever is in effect is a root that ends in our own folder.
+        assert!(resolve(Some('D')).ends_with(ROOT_DIR_NAME) || !cfg!(windows));
+    }
+
+    #[test]
+    fn clearing_removes_our_volume_directories_and_nothing_else() {
+        let root = temp_dir("clear");
+        for letter in ["C", "E"] {
+            let dir = root.join(letter);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("meta.json"), b"{}").unwrap();
+        }
+        // A folder that is not a volume directory stays, and so does the root itself.
+        fs::create_dir_all(root.join("notes")).unwrap();
+
+        let mut removed = clear(&root).unwrap();
+        removed.sort();
+        assert_eq!(removed, ["C", "E"]);
+        assert!(!root.join("E").exists());
+        assert!(root.join("notes").exists(), "a folder that is not a volume stays");
+        assert!(root.exists(), "the root is the setting's, not ours to delete");
+    }
+
+    #[test]
+    fn clearing_nowhere_is_not_an_error() {
+        let root = temp_dir("clear2");
+        assert!(clear(&root.join("gone")).unwrap().is_empty());
     }
 
     #[test]
