@@ -271,6 +271,10 @@ fn a_star_wildcard_is_decided_per_document() {
         assert_eq!(paths.len(), records.len(), "{pattern:?} misses records");
         assert!(paths.contains(&r"C:\".to_string()), "{pattern:?} misses the nameless root");
     }
+    // The same pattern against the path: every record has one, so the count must match too.
+    let by_path = SearchOptions { match_path: true, ..SearchOptions::default() };
+    let paths = new_paths(&engine, "*", by_path, Sort::default());
+    assert_eq!(paths.len(), records.len(), "a path wildcard misses records");
     // With something to narrow it, the wildcard still narrows instead of scanning everything.
     let narrowed = new_paths(&engine, "main*", SearchOptions::default(), Sort::default());
     let expected = records.iter().filter(|r| r.name.to_lowercase().starts_with("main")).count();
