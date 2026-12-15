@@ -62,15 +62,6 @@ pub enum Source {
     Walk,
 }
 
-impl Source {
-    pub fn label(self) -> &'static str {
-        match self {
-            Source::Mft => "NTFS MFT",
-            Source::Walk => "folder scan",
-        }
-    }
-}
-
 pub struct VolumeIndex {
     pub letter: char,
     pub source: Source,

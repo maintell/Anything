@@ -50,6 +50,9 @@ Anything is one of the open-source desktop apps from [Pierruno](https://pierruno
 - **Quick search bar (Windows).** Press **Alt+Space** anywhere for a launcher-style search box that
   ranks programs and close matches first. Anything keeps running in the notification area when
   its window is closed.
+- **English and Simplified Chinese.** The interface, the quick search bar and the notification area
+  menu follow Windows on first start, and switch under **File → Language** or in Settings.
+  `ANYTHING_LANG=en` or `ANYTHING_LANG=zh-Hans` overrides the choice for one run.
 
 ## Platforms
 

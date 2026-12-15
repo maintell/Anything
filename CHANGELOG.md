@@ -42,6 +42,13 @@ All notable changes to this project are documented here. The format follows
   result, Ctrl+Enter shows it in its folder, Shift+Enter shows all results in the main window.
 - Notification area icon while quick search is on: clicking it shows the window, and its menu
   offers Open Anything, Quick search and Exit. Starting Anything again shows the running instance.
+- Interface languages: English and Simplified Chinese (ZH-01). Every text the interface shows lives
+  in `src/i18n.rs`, one table per language, so a missing translation or a `{placeholder}` spelled
+  differently in one language fails the build or a test. The first start follows Windows, the choice
+  is kept between sessions and also covers the quick search bar, the notification area menu, the
+  preview pane and the status bar; Settings warns when no font with Chinese glyphs was found.
+  `ANYTHING_LANG=en` or `ANYTHING_LANG=zh-Hans` overrides it for one run. The hint a malformed query
+  comes back with (`size:>10zb`) is still English.
 - Linux support. Anything used to find no drives on Linux, so nothing was indexed and every search
   came back empty. It now indexes the file system root `/` with the folder scan, including the
   file systems mounted below it but not `/proc`, `/sys`, `/dev` and `/run`. Paths use `/`, and

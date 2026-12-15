@@ -7,6 +7,7 @@
 
 use crate::actions;
 use crate::hotkey::{self, BarRequest, BarSignals};
+use crate::i18n::{self, Lang, Strings};
 use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, Index, VolumeIndex};
 use crate::search::{Hit, SearchOptions, Searcher, Sort};
 use crate::util::{group_digits, win32_alias};
@@ -189,6 +190,8 @@ pub struct QuickBar {
     /// window's status bar.
     shell_errors: std::sync::mpsc::Sender<String>,
     last_height: f32,
+    /// Follows the main window's language, set from there when it changes.
+    lang: Lang,
 }
 
 impl QuickBar {
@@ -197,6 +200,7 @@ impl QuickBar {
         signals: Arc<BarSignals>,
         to_main: Sender<String>,
         shell_errors: std::sync::mpsc::Sender<String>,
+        lang: Lang,
     ) -> Self {
         let repaint = ctx.clone();
         QuickBar {
@@ -223,7 +227,18 @@ impl QuickBar {
             to_main,
             shell_errors,
             last_height: height(0, false),
+            lang,
         }
+    }
+
+    /// The main window switched language; the bar shows its text from the next frame on.
+    pub fn set_language(&mut self, lang: Lang) {
+        self.lang = lang;
+        self.ctx.request_repaint_of(viewport_id());
+    }
+
+    fn t(&self) -> &'static Strings {
+        self.lang.strings()
     }
 
     /// A newer index snapshot. While the bar is closed it is only remembered for the next search.
@@ -304,9 +319,7 @@ impl QuickBar {
             }
             // The shell would act on a different item for these, as in the main window (FC-15);
             // elsewhere such names are ordinary.
-            _ if cfg!(windows) && win32_alias(&full) => Err(std::io::Error::other(
-                "the name ends in a dot or space or is a device name, so Windows would open a different item",
-            )),
+            _ if cfg!(windows) && win32_alias(&full) => Err(std::io::Error::other(self.t().win32_alias_refused)),
             // The shell can block for seconds (slow share, placeholder, handler load), and this
             // runs on the UI thread, so the launch goes to a worker and the bar closes at once.
             Activate::Open | Activate::Reveal => {
@@ -327,7 +340,10 @@ impl QuickBar {
         };
         match result {
             Ok(()) => self.close(),
-            Err(e) => self.error = Some(format!("Failed: {e}")),
+            Err(e) => {
+                let message = i18n::fill(self.t().failed, &[("error", &e.to_string())]);
+                self.error = Some(message);
+            }
         }
     }
 
@@ -470,9 +486,10 @@ impl QuickBar {
             ui.allocate_ui(egui::vec2(ui.available_width(), INPUT_HEIGHT), |ui| {
                 ui.set_min_height(INPUT_HEIGHT);
                 ui.centered_and_justified(|ui| {
+                    let hint = self.t().bar_hint;
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.query)
-                            .hint_text("Search files, folders and programs…")
+                            .hint_text(hint)
                             .font(FontId::proportional(20.0))
                             .frame(egui::Frame::NONE)
                             .align(egui::Align2::LEFT_CENTER),
@@ -525,17 +542,16 @@ impl QuickBar {
         if let Some(err) = &self.error {
             return RichText::new(err).small().color(visuals.error_fg_color);
         }
+        let t = self.t();
         let text = if !self.rows.is_empty() {
-            format!(
-                "{} results   ·   Enter open   ·   Ctrl+Enter show in folder   ·   Shift+Enter all results",
-                group_digits(self.total)
-            )
+            let count = group_digits(self.total);
+            i18n::fill(i18n::plural(t.bar_footer, self.total), &[("count", &count)])
         } else if self.searching {
-            "Searching…".to_string()
+            t.searching.to_string()
         } else if self.index.volumes.is_empty() {
-            "Indexing drives…".to_string()
+            t.indexing_drives.to_string()
         } else {
-            "No results".to_string()
+            t.no_results.to_string()
         };
         RichText::new(text).small().weak()
     }
@@ -668,7 +684,7 @@ mod tests {
         let (index, hits) = index(&[("code.exe", 0), ("code.txt", 0)]);
         let (to_main, _) = crossbeam_channel::unbounded();
         let (errors, _) = std::sync::mpsc::channel();
-        let mut bar = QuickBar::new(egui::Context::default(), Arc::default(), to_main, errors);
+        let mut bar = QuickBar::new(egui::Context::default(), Arc::default(), to_main, errors, Lang::En);
         bar.index = index.clone();
         bar.shown = index;
         bar.total = hits.len();

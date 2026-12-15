@@ -2,6 +2,7 @@
 
 use crate::actions;
 use crate::hotkey::{self, Background, BarSignals, DEFAULT_HOTKEY, Hotkey};
+use crate::i18n::{self, Lang, Strings};
 use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, Index, SortKey, Source, data_dir};
 use crate::indexer::{Drive, IndexEvent, Indexer, Phase, fixed_drives};
 use crate::mft_helper::MftHelper;
@@ -25,6 +26,7 @@ const KEY_SORT: &str = "sort";
 const KEY_QUICK_SEARCH: &str = "quick_search";
 const KEY_HOTKEY: &str = "quick_search_hotkey";
 const KEY_CLOSE_NOTICE_SHOWN: &str = "close_notice_shown";
+const KEY_LANG: &str = "language";
 /// Upper end of the "re-index when older than" setting: one week.
 const MAX_AGE_LIMIT_MINUTES: u64 = 10_080;
 /// How long a status message stays in the status bar.
@@ -129,7 +131,7 @@ enum HotkeyEdit {
     /// Register this hotkey.
     Apply(Hotkey),
     /// The text is no hotkey, for this reason.
-    Invalid(String),
+    Invalid(crate::hotkey::HotkeyError),
 }
 
 /// The field is settled when it loses the focus, or when Settings closes: that takes the field
@@ -257,11 +259,20 @@ pub struct AnythingApp {
     /// Wakes the window when the status text expires.
     egui_ctx: egui::Context,
     tz_offset: i64,
+    /// The language of everything this window and the bar show.
+    lang: Lang,
+    /// Whether the system font that draws Chinese was found; `false` with Chinese chosen means
+    /// boxes, which Settings says rather than leaving the user to wonder.
+    cjk_font: bool,
 }
 
 impl AnythingApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let get = |key: &str| cc.storage.and_then(|s| s.get_string(key));
+        // The first start follows the system; afterwards the language chosen in Settings stands.
+        let lang = get(KEY_LANG).and_then(|tag| Lang::parse(&tag)).unwrap_or_else(Lang::detect);
+        // Before any text is laid out, so nothing is drawn with fonts that lack its glyphs.
+        let cjk_font = i18n::install_fonts(&cc.egui_ctx, lang);
         let editor = get(KEY_EDITOR).filter(|s| !s.trim().is_empty()).unwrap_or_else(actions::default_editor);
         let excluded: BTreeSet<char> = get(KEY_EXCLUDED).unwrap_or_default().chars().filter(char::is_ascii_uppercase).collect();
         // Clamped like the settings field, so an edited value cannot overflow the duration.
@@ -298,6 +309,7 @@ impl AnythingApp {
             Arc::clone(&bar_signals),
             to_main,
             shell_errors.0.clone(),
+            lang,
         )));
 
         let mut app = AnythingApp {
@@ -357,6 +369,8 @@ impl AnythingApp {
             status: None,
             egui_ctx: cc.egui_ctx.clone(),
             tz_offset: local_offset(),
+            lang,
+            cjk_font,
         };
         // The hotkey and tray icon exist on Windows only.
         if app.quick_search && cfg!(windows) {
@@ -370,7 +384,10 @@ impl AnythingApp {
     fn start_background(&mut self, ctx: &egui::Context) {
         match Background::start(self.hotkey, ctx.clone(), Arc::clone(&self.bar_signals)) {
             Ok(background) => self.background = Some(background),
-            Err(e) => self.hotkey_error = Some(format!("Quick search is not available: {e}")),
+            Err(e) => {
+                let t = self.t();
+                self.hotkey_error = Some(i18n::fill(t.quick_search_unavailable, &[("error", &e.to_string())]));
+            }
         }
     }
 
@@ -393,7 +410,7 @@ impl AnythingApp {
                     background.set_hotkey(hotkey);
                 }
             }
-            HotkeyEdit::Invalid(e) => self.hotkey_text_error = Some(e),
+            HotkeyEdit::Invalid(e) => self.hotkey_text_error = Some(e.text(self.t())),
         }
     }
 
@@ -435,23 +452,22 @@ impl AnythingApp {
         }
         let mut keep_running = false;
         let mut exit = false;
+        let t = self.t();
+        let hotkey = self.hotkey.to_string();
         let modal = egui::Modal::new(egui::Id::unique("close-notice")).show(ctx, |ui| {
             ui.set_width(440.0);
-            ui.heading("Anything keeps running");
-            ui.label(format!(
-                "Closing the window keeps Anything in the notification area, so {} can open quick search from anywhere.",
-                self.hotkey
-            ));
+            ui.heading(t.close_notice_title);
+            ui.label(i18n::fill(t.close_notice_body, &[("hotkey", &hotkey)]));
             if let Some(err) = &self.hotkey_error {
                 ui.add_space(4.0);
-                ui.colored_label(ui.visuals().error_fg_color, format!("{err}. Choose another hotkey in File > Settings."));
+                ui.colored_label(ui.visuals().error_fg_color, i18n::fill(t.close_notice_error, &[("error", err)]));
             }
             ui.add_space(4.0);
-            ui.label("To quit, use File > Exit or right-click the icon. To close normally instead, turn off quick search in File > Settings.");
+            ui.label(t.close_notice_how_to_quit);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                keep_running = ui.button("Keep running").clicked();
-                exit = ui.button("Exit now").clicked();
+                keep_running = ui.button(t.keep_running).clicked();
+                exit = ui.button(t.exit_now).clicked();
             });
         });
         // Dismissing it leaves the window open and answers nothing, so it can ask again.
@@ -512,7 +528,7 @@ impl AnythingApp {
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     // No tray icon or hotkey is left to bring a hidden window back.
                     self.background = None;
-                    self.hotkey_error = Some("Quick search stopped unexpectedly. Turn it off and on to restart it.".into());
+                    self.hotkey_error = Some(self.t().quick_search_stopped.into());
                     self.show_main(ctx);
                     break;
                 }
@@ -539,6 +555,26 @@ impl AnythingApp {
         self.status = Some((msg.into(), Instant::now()));
         // An idle window paints nothing on its own, and the text would stay up for good.
         self.egui_ctx.request_repaint_after(STATUS_DURATION);
+    }
+
+    /// The text of the current language.
+    fn t(&self) -> &'static Strings {
+        self.lang.strings()
+    }
+
+    /// Switches the language of everything on screen, and of the next start, without a restart.
+    fn set_language(&mut self, ctx: &egui::Context, lang: Lang) {
+        if lang == self.lang {
+            return;
+        }
+        self.lang = lang;
+        // Only a language the built-in fonts cannot draw loads the system font, and only once.
+        if !self.cjk_font {
+            self.cjk_font = i18n::install_fonts(ctx, lang);
+        }
+        hotkey::set_tray_language(lang);
+        self.quick_bar.lock().unwrap_or_else(|e| e.into_inner()).set_language(lang);
+        ctx.request_repaint();
     }
 
     fn max_age(&self) -> Duration {
@@ -629,7 +665,7 @@ impl AnythingApp {
         }
         let same = self.selected_row == Some(row);
         if !same && self.saving.is_some() {
-            self.set_status("Still saving…");
+            self.set_status(self.t().still_saving);
             return;
         }
         if !same && self.preview.as_ref().is_some_and(|p| p.dirty) {
@@ -677,20 +713,21 @@ impl AnythingApp {
         self.preview = None;
         self.edit_when_ready = false;
         self.preview_request = Some(path.clone());
-        self.preview_loader.submit(path, is_dir);
+        self.preview_loader.submit(path, is_dir, self.lang);
     }
 
     /// Starts editing the loaded preview. A truncated text preview is first read in full on the
     /// preview thread (the current preview stays visible); editing starts when that arrives.
     fn start_edit(&mut self) {
+        let t = self.t();
         let Some(p) = self.preview.as_mut() else { return };
         if p.needs_full_read() {
             let path = p.path.clone();
             self.preview_request = Some(path.clone());
-            self.preview_loader.submit_edit(path);
+            self.preview_loader.submit_edit(path, self.lang);
             self.edit_when_ready = true;
-            self.set_status("Reading the whole file for editing…");
-        } else if let Err(e) = p.begin_edit() {
+            self.set_status(t.reading_whole_file);
+        } else if let Err(e) = p.begin_edit(t) {
             self.set_status(e);
         }
     }
@@ -703,9 +740,7 @@ impl AnythingApp {
         // only take plain paths, so items Win32 would resolve to another file are refused (FC-15).
         let path = fs_path(&full);
         let shell_path = if cfg!(windows) && win32_alias(&full) {
-            Err(std::io::Error::other(
-                "the name ends in a dot or space or is a device name, so Windows would open a different item",
-            ))
+            Err(std::io::Error::other(self.t().win32_alias_refused))
         } else {
             Ok(PathBuf::from(&full))
         };
@@ -741,12 +776,12 @@ impl AnythingApp {
             }),
             RowAction::CopyPath => {
                 ctx.copy_text(full.clone());
-                self.set_status("Copied full path");
+                self.set_status(self.t().copied_path);
                 Ok(())
             }
             RowAction::CopyName => {
                 ctx.copy_text(name);
-                self.set_status("Copied name");
+                self.set_status(self.t().copied_name);
                 Ok(())
             }
             RowAction::EditInline => {
@@ -764,7 +799,7 @@ impl AnythingApp {
             }
         };
         if let Err(e) = result {
-            self.set_status(format!("Failed: {e}"));
+            self.set_status(i18n::fill(self.t().failed, &[("error", &e.to_string())]));
         }
     }
 
@@ -787,7 +822,7 @@ impl AnythingApp {
 
     fn poll_shell(&mut self, ctx: &egui::Context) {
         while let Ok(e) = self.shell_errors.1.try_recv() {
-            self.set_status(format!("Failed: {e}"));
+            self.set_status(i18n::fill(self.t().failed, &[("error", &e.to_string())]));
         }
         while let Ok(confirm) = self.editor_resolved.1.try_recv() {
             // A command that now resolves to another program is asked about again.
@@ -797,7 +832,7 @@ impl AnythingApp {
             match confirm {
                 EditorConfirm { command, file, program: Ok(program) } if confirmed => {
                     if let Err(e) = self.shell_in_background(ctx, move || actions::edit_with(&program, &command, &file)) {
-                        self.set_status(format!("Failed: {e}"));
+                        self.set_status(i18n::fill(self.t().failed, &[("error", &e.to_string())]));
                     }
                 }
                 confirm => self.editor_confirm = Some(confirm),
@@ -808,7 +843,7 @@ impl AnythingApp {
     fn rescan(&mut self) {
         let drives = self.included_drives();
         self.indexer.start(drives, self.max_age(), true);
-        self.set_status("Re-indexing all drives…");
+        self.set_status(self.t().reindexing);
     }
 
     /// Starts the elevated NTFS helper (UAC prompt) on a background thread. The window keeps
@@ -826,9 +861,12 @@ impl AnythingApp {
         match spawned {
             Ok(_) => {
                 self.helper_start = Some(rx);
-                self.set_status("Starting the NTFS helper…");
+                self.set_status(self.t().starting_helper);
             }
-            Err(e) => self.set_status(format!("Could not start the NTFS helper: {e}")),
+            Err(e) => {
+                let t = self.t();
+                self.set_status(i18n::fill(t.could_not_start_helper, &[("error", &e.to_string())]));
+            }
         }
     }
 
@@ -845,9 +883,12 @@ impl AnythingApp {
                 self.indexer.set_mft_helper(helper);
                 let drives = self.included_drives();
                 self.indexer.start(drives, self.max_age(), true);
-                self.set_status("Fast NTFS indexing is on: re-indexing NTFS drives…");
+                self.set_status(self.t().fast_indexing_on);
             }
-            Err(e) => self.set_status(format!("Fast NTFS indexing is not available: {e}")),
+            Err(e) => {
+                let t = self.t();
+                self.set_status(i18n::fill(t.fast_indexing_unavailable, &[("error", &e.to_string())]));
+            }
         }
     }
 
@@ -856,7 +897,7 @@ impl AnythingApp {
     /// succeeds (switching to another result, or closing).
     fn save_edit(&mut self, force: bool, then: Option<Pending>, ctx: &egui::Context) {
         if self.saving.is_some() {
-            self.set_status("Still saving…");
+            self.set_status(self.t().still_saving);
             return;
         }
         let Some(p) = self.preview.as_ref() else { return };
@@ -870,9 +911,12 @@ impl AnythingApp {
         match spawned {
             Ok(_) => {
                 self.saving = Some(Saving { done: rx, then });
-                self.set_status("Saving…");
+                self.set_status(self.t().saving);
             }
-            Err(e) => self.set_status(format!("Save failed: {e}")),
+            Err(e) => {
+                let t = self.t();
+                self.set_status(i18n::fill(t.save_failed, &[("error", &e.to_string())]));
+            }
         }
     }
 
@@ -885,7 +929,7 @@ impl AnythingApp {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.saving = None;
                 self.quitting = false;
-                self.set_status("Save failed: the save thread stopped");
+                self.set_status(self.t().save_thread_stopped);
                 return;
             }
         };
@@ -906,7 +950,8 @@ impl AnythingApp {
         };
         match result {
             Ok(()) => {
-                self.set_status(format!("Saved {name}"));
+                let t = self.t();
+                self.set_status(i18n::fill(t.saved_file, &[("name", &name)]));
                 match then {
                     // Typed while saving: ask again rather than drop those edits.
                     Some(next) if dirty => self.pending = Some(next),
@@ -920,12 +965,15 @@ impl AnythingApp {
             }
             Err(SaveError::Conflict(kind)) => {
                 self.quitting = false;
-                let choose = if self.preview.is_some() { " Choose Overwrite or Reload." } else { "" };
-                self.set_status(format!("Not saved. {}{choose}", kind.describe()));
+                let t = self.t();
+                let choose = if self.preview.is_some() { t.choose_overwrite_reload } else { "" };
+                let message = i18n::fill(t.not_saved, &[("reason", kind.describe(t)), ("choose", choose)]);
+                self.set_status(message);
             }
             Err(SaveError::Io(e)) => {
                 self.quitting = false;
-                self.set_status(format!("Save failed: {e}"));
+                let message = i18n::fill(self.t().save_failed, &[("error", &e)]);
+                self.set_status(message);
             }
         }
     }
@@ -1057,56 +1105,70 @@ impl AnythingApp {
     // ── Panels ──
 
     fn menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let t = self.t();
+        let mut chosen_lang = None;
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui.add(egui::Button::new("Re-index all drives").shortcut_text("F5")).clicked() {
+            ui.menu_button(t.menu_file, |ui| {
+                if ui.add(egui::Button::new(t.menu_reindex).shortcut_text("F5")).clicked() {
                     self.rescan();
                     ui.close();
                 }
                 if cfg!(windows)
                     && !self.indexer.fast_indexing()
-                    && ui.add_enabled(self.helper_start.is_none(), egui::Button::new("Fast NTFS indexing (asks for administrator rights)")).clicked()
+                    && ui.add_enabled(self.helper_start.is_none(), egui::Button::new(t.menu_fast_indexing)).clicked()
                 {
                     ui.close();
                     self.start_fast_indexing(ctx);
                 }
-                if ui.button("Settings…").clicked() {
+                if ui.button(t.menu_settings).clicked() {
                     self.show_settings = true;
                     ui.close();
                 }
+                ui.menu_button(t.menu_language, |ui| {
+                    for lang in Lang::ALL {
+                        if ui.radio(self.lang == lang, lang.endonym()).clicked() {
+                            chosen_lang = Some(lang);
+                            ui.close();
+                        }
+                    }
+                });
                 ui.separator();
-                if ui.button("Exit").clicked() {
+                if ui.button(t.menu_exit).clicked() {
                     self.quit(ctx);
                 }
             });
-            ui.menu_button("Search", |ui| {
+            ui.menu_button(t.menu_search, |ui| {
                 let before = self.options;
-                ui.checkbox(&mut self.options.match_case, "Match case");
-                ui.checkbox(&mut self.options.match_path, "Match full path");
-                ui.checkbox(&mut self.options.regex, "Regular expression");
+                ui.checkbox(&mut self.options.match_case, t.menu_match_case);
+                ui.checkbox(&mut self.options.match_path, t.menu_match_path);
+                ui.checkbox(&mut self.options.regex, t.menu_regex);
                 if self.options != before {
                     self.submit_search();
                 }
             });
-            ui.menu_button("View", |ui| {
+            ui.menu_button(t.menu_view, |ui| {
                 let editing = self.preview.as_ref().is_some_and(|p| p.editing);
-                let item = egui::Button::selectable(self.show_preview, "Preview pane").shortcut_text("F2");
+                let item = egui::Button::selectable(self.show_preview, t.menu_preview_pane).shortcut_text("F2");
                 if ui.add_enabled(!editing, item).clicked() {
                     self.show_preview = !self.show_preview;
                     self.load_preview();
                     ui.close();
                 }
             });
-            ui.menu_button("Help", |ui| {
-                if ui.add(egui::Button::new("Search syntax & shortcuts").shortcut_text("F1")).clicked() {
+            ui.menu_button(t.menu_help, |ui| {
+                if ui.add(egui::Button::new(t.menu_help_shortcuts).shortcut_text("F1")).clicked() {
                     self.show_help = true;
                     ui.close();
                 }
             });
         });
+        if let Some(lang) = chosen_lang {
+            self.set_language(ctx, lang);
+        }
     }
 
     fn search_bar(&mut self, ui: &mut egui::Ui) {
+        let t = self.t();
         ui.add_space(6.0);
         let row = egui::vec2(ui.available_width(), 30.0);
         ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
@@ -1119,15 +1181,15 @@ impl AnythingApp {
                 }
             };
             let mut changed = false;
-            changed |= toggle(ui, &mut self.options.regex, ".*", "Regular expression");
-            changed |= toggle(ui, &mut self.options.match_path, "\\", "Match full path");
-            changed |= toggle(ui, &mut self.options.match_case, "Aa", "Match case");
+            changed |= toggle(ui, &mut self.options.regex, ".*", t.menu_regex);
+            changed |= toggle(ui, &mut self.options.match_path, "\\", t.menu_match_path);
+            changed |= toggle(ui, &mut self.options.match_case, "Aa", t.menu_match_case);
 
             let resp = ui.add_sized(
                 [ui.available_width(), 28.0],
                 egui::TextEdit::singleline(&mut self.query)
                     .id(egui::Id::unique(SEARCH_BOX_ID))
-                    .hint_text("Search everything…   e.g.  report ext:pdf   *.rs   size:>100mb   dm:today   folder:src")
+                    .hint_text(t.search_hint)
                     .font(egui::TextStyle::Body)
                     .align(egui::Align2::LEFT_CENTER),
             );
@@ -1149,13 +1211,15 @@ impl AnythingApp {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let t = self.t();
         ui.horizontal(|ui| {
             let total = self.shown.total_entries();
             let count = group_digits(self.hits.len());
             let text = if self.query.trim().is_empty() {
-                format!("{count} objects")
+                i18n::fill(i18n::plural(t.objects, self.hits.len()), &[("count", &count)])
             } else {
-                format!("{count} of {} objects", group_digits(total))
+                let total_text = group_digits(total);
+                i18n::fill(i18n::plural(t.of_objects, total), &[("count", &count), ("total", &total_text)])
             };
             ui.label(RichText::new(text).strong());
             if self.searching {
@@ -1174,34 +1238,32 @@ impl AnythingApp {
                 if cfg!(windows)
                     && !self.indexer.fast_indexing()
                     && ui
-                        .add_enabled(self.helper_start.is_none(), egui::Button::new("⚡ Fast NTFS indexing").small())
-                        .on_hover_text(
-                            "Starts a small helper with administrator rights (one UAC prompt) that reads the NTFS master \
-                             file table: indexing takes seconds instead of minutes. Anything itself keeps running without them.",
-                        )
+                        .add_enabled(self.helper_start.is_none(), egui::Button::new(t.fast_indexing).small())
+                        .on_hover_text(t.fast_indexing_tip)
                         .clicked()
                 {
                     self.start_fast_indexing(ctx);
                 }
                 let statuses: Vec<_> = self.indexer.status.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
                 for s in statuses.iter().rev() {
-                    drive_chip(ui, s);
+                    drive_chip(ui, s, t);
                 }
             });
         });
     }
 
     fn results_table(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let t = self.t();
         if self.hits.is_empty() {
             ui.centered_and_justified(|ui| {
                 let msg = if self.index.volumes.is_empty() && self.indexer.is_busy() {
-                    "Indexing drives…"
+                    t.indexing_drives
                 } else if self.searching {
-                    "Searching…"
+                    t.searching
                 } else if self.index.volumes.is_empty() {
-                    "No drives indexed. Check File > Settings."
+                    t.no_drives_indexed
                 } else {
-                    "No results"
+                    t.no_results
                 };
                 ui.weak(msg);
             });
@@ -1237,10 +1299,10 @@ impl AnythingApp {
         table
             .header(24.0, |mut header| {
                 for (key, title) in [
-                    (SortKey::Name, "Name"),
-                    (SortKey::Path, "Path"),
-                    (SortKey::Size, "Size"),
-                    (SortKey::Modified, "Date Modified"),
+                    (SortKey::Name, t.col_name),
+                    (SortKey::Path, t.col_path),
+                    (SortKey::Size, t.col_size),
+                    (SortKey::Modified, t.col_modified),
                 ] {
                     header.col(|ui| {
                         let arrow = match (sort.key == key, sort.descending) {
@@ -1293,13 +1355,13 @@ impl AnythingApp {
                     }
                     resp.context_menu(|ui| {
                         let items = [
-                            ("Open", RowAction::Open),
-                            ("Show in folder", RowAction::Reveal),
-                            ("Edit in preview pane", RowAction::EditInline),
-                            ("Open in external editor", RowAction::EditExternal),
-                            ("Copy full path", RowAction::CopyPath),
-                            ("Copy name", RowAction::CopyName),
-                            ("Properties", RowAction::Properties),
+                            (t.open, RowAction::Open),
+                            (t.show_in_folder, RowAction::Reveal),
+                            (t.edit_inline, RowAction::EditInline),
+                            (t.edit_external, RowAction::EditExternal),
+                            (t.copy_path, RowAction::CopyPath),
+                            (t.copy_name, RowAction::CopyName),
+                            (t.properties, RowAction::Properties),
                         ];
                         for (label, act) in items {
                             if matches!(act, RowAction::EditInline | RowAction::EditExternal) && e.is_dir()
@@ -1340,9 +1402,10 @@ impl AnythingApp {
     }
 
     fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let t = self.t();
         let Some(hit) = self.selected else {
             ui.add_space(12.0);
-            ui.weak("Select a result to preview it here.");
+            ui.weak(t.select_to_preview);
             return;
         };
         self.load_preview();
@@ -1355,11 +1418,19 @@ impl AnythingApp {
         ui.add_space(6.0);
         ui.add(egui::Label::new(RichText::new(&name).heading()).wrap());
         ui.add(egui::Label::new(RichText::new(&path).small().weak()).wrap());
-        ui.weak(format!(
-            "{} · {} · indexed by {}",
-            format_size(e.size),
-            format_filetime(e.mtime, self.tz_offset),
-            source.label()
+        ui.weak(i18n::fill(
+            t.indexed_by,
+            &[
+                ("size", &format_size(e.size)),
+                ("date", &format_filetime(e.mtime, self.tz_offset)),
+                (
+                    "source",
+                    match source {
+                        Source::Mft => t.source_mft,
+                        Source::Walk => t.source_walk,
+                    },
+                ),
+            ],
         ));
         ui.add_space(4.0);
 
@@ -1370,31 +1441,31 @@ impl AnythingApp {
         let not_editable = self.preview.as_ref().and_then(|p| p.not_editable.clone());
 
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Open").clicked() {
+            if ui.button(t.open).clicked() {
                 action = Some(RowAction::Open);
             }
-            if ui.button("Show in folder").clicked() {
+            if ui.button(t.show_in_folder).clicked() {
                 action = Some(RowAction::Reveal);
             }
-            if ui.button("Copy path").clicked() {
+            if ui.button(t.copy_path).clicked() {
                 action = Some(RowAction::CopyPath);
             }
             if !e.is_dir() {
                 if !editing {
-                    let resp = ui.add_enabled(can_edit, egui::Button::new("✏ Edit"));
+                    let resp = ui.add_enabled(can_edit, egui::Button::new(t.edit));
                     let resp = match &not_editable {
-                        Some(reason) => resp.on_disabled_hover_text(format!("Cannot edit inline: {reason}")),
-                        None => resp.on_hover_text("Edit this file here (F4)"),
+                        Some(reason) => resp.on_disabled_hover_text(i18n::fill(t.cannot_edit_inline, &[("reason", reason)])),
+                        None => resp.on_hover_text(t.edit_hint),
                     };
                     if resp.clicked() {
                         begin_edit = true;
                     }
                 }
-                if ui.button("External editor").on_hover_text(format!("{} (Ctrl+E)", self.editor)).clicked() {
+                if ui.button(t.external_editor).on_hover_text(format!("{} (Ctrl+E)", self.editor)).clicked() {
                     action = Some(RowAction::EditExternal);
                 }
             }
-            if cfg!(windows) && ui.button("Properties").clicked() {
+            if cfg!(windows) && ui.button(t.properties).clicked() {
                 action = Some(RowAction::Properties);
             }
         });
@@ -1403,32 +1474,30 @@ impl AnythingApp {
             let (dirty, conflict) = self.preview.as_ref().map_or((false, None), |p| (p.dirty, p.conflict));
             let saving = self.saving.is_some();
             ui.horizontal(|ui| {
-                if ui.add_enabled(dirty && !saving, egui::Button::new("💾 Save")).on_hover_text("Ctrl+S").clicked() {
+                if ui.add_enabled(dirty && !saving, egui::Button::new(t.save)).on_hover_text("Ctrl+S").clicked() {
                     save = true;
                 }
-                if ui.add_enabled(!saving, egui::Button::new(if dirty { "Discard changes" } else { "Done" })).clicked() {
+                if ui.add_enabled(!saving, egui::Button::new(if dirty { t.discard_changes } else { t.done })).clicked() {
                     cancel = true;
                 }
                 if saving {
                     ui.spinner();
-                    ui.weak("Saving…");
+                    ui.weak(t.saving);
                 } else if dirty {
-                    ui.colored_label(ui.visuals().warn_fg_color, "⏺ modified");
+                    ui.colored_label(ui.visuals().warn_fg_color, t.modified);
                 }
             });
             if let Some(style) = self.preview.as_ref().and_then(|p| p.mixed_newlines_saved_as()) {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("This file mixes CRLF and LF line endings. Saving uses {style} for every line."),
-                );
+                let warning = i18n::fill(t.mixed_newlines, &[("style", style)]);
+                ui.colored_label(ui.visuals().warn_fg_color, warning);
             }
             if let Some(kind) = conflict {
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(ui.visuals().error_fg_color, kind.describe());
-                    if ui.add_enabled(!saving, egui::Button::new("Overwrite")).clicked() {
+                    ui.colored_label(ui.visuals().error_fg_color, kind.describe(t));
+                    if ui.add_enabled(!saving, egui::Button::new(t.overwrite)).clicked() {
                         force_save = true;
                     }
-                    if ui.add_enabled(!saving, egui::Button::new("Reload from disk")).clicked() {
+                    if ui.add_enabled(!saving, egui::Button::new(t.reload_from_disk)).clicked() {
                         reload = true;
                     }
                 });
@@ -1451,10 +1520,10 @@ impl AnythingApp {
                     }
                 });
             } else {
-                show_content(ui, &mut p.content);
+                show_content(ui, &mut p.content, t);
             }
         } else if self.preview_request.is_some() {
-            ui.weak("Loading preview…");
+            ui.weak(t.loading_preview);
         }
 
         if begin_edit {
@@ -1487,19 +1556,20 @@ impl AnythingApp {
             .unwrap_or_default();
         let closing = matches!(pending, Pending::Close);
         let mut choice = None;
+        let t = self.t();
         let modal = egui::Modal::new(egui::Id::unique("unsaved-changes")).show(ctx, |ui| {
             ui.set_width(340.0);
-            ui.heading("Unsaved changes");
-            ui.label(format!("Save your changes to {name}?"));
+            ui.heading(t.unsaved_title);
+            ui.label(i18n::fill(t.unsaved_question, &[("name", &name)]));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
+                if ui.button(t.save).clicked() {
                     choice = Some(0);
                 }
-                if ui.button("Don't save").clicked() {
+                if ui.button(t.dont_save).clicked() {
                     choice = Some(1);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(t.cancel).clicked() {
                     choice = Some(2);
                 }
             });
@@ -1539,22 +1609,23 @@ impl AnythingApp {
     fn editor_confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(confirm) = &self.editor_confirm else { return };
         let mut choice = None;
+        let t = self.t();
         let modal = egui::Modal::new(egui::Id::unique("confirm-elevated-editor")).show(ctx, |ui| {
             ui.set_width(420.0);
-            ui.heading("Run the editor as administrator?");
-            ui.label("Anything is running as administrator, so the external editor would too.");
+            ui.heading(t.editor_admin_title);
+            ui.label(t.editor_admin_body);
             ui.add_space(4.0);
             ui.label(RichText::new(&confirm.command).monospace());
             match &confirm.program {
-                Ok(p) => ui.weak(format!("Program: {}", p.display())),
+                Ok(p) => ui.weak(i18n::fill(t.program, &[("path", &p.display().to_string())])),
                 Err(e) => ui.colored_label(Color32::RED, e),
             };
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(confirm.program.is_ok(), egui::Button::new("Run as administrator")).clicked() {
+                if ui.add_enabled(confirm.program.is_ok(), egui::Button::new(t.run_as_admin)).clicked() {
                     choice = Some(true);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(t.cancel).clicked() {
                     choice = Some(false);
                 }
             });
@@ -1567,7 +1638,7 @@ impl AnythingApp {
         if run {
             self.editor_confirmed = Some((command.clone(), program.clone()));
             if let Err(e) = self.shell_in_background(ctx, move || actions::edit_with(&program, &command, &file)) {
-                self.set_status(format!("Failed: {e}"));
+                self.set_status(i18n::fill(self.t().failed, &[("error", &e.to_string())]));
             }
         }
     }
@@ -1577,17 +1648,35 @@ impl AnythingApp {
         let mut changed_drives: Vec<(char, bool)> = Vec::new();
         let mut clear_cache = false;
         let (mut quick_toggled, mut hotkey_lost_focus) = (false, false);
-        egui::Window::new("Settings")
+        let mut chosen_lang = None;
+        let t = self.t();
+        let cjk_font = self.cjk_font;
+        egui::Window::new(t.settings)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.strong("External editor");
-                ui.label("Command used by “External editor” and Ctrl+E. The file path is appended.");
+                ui.strong(t.language);
+                ui.horizontal(|ui| {
+                    for lang in Lang::ALL {
+                        if ui.radio(self.lang == lang, lang.endonym()).clicked() {
+                            chosen_lang = Some(lang);
+                        }
+                    }
+                });
+                ui.weak(t.language_note);
+                // Chinese without a Chinese font is boxes, which looks like a bug in the program.
+                if !cjk_font && self.lang.needs_cjk() {
+                    ui.colored_label(ui.visuals().warn_fg_color, t.font_missing);
+                }
+                ui.add_space(10.0);
+
+                ui.strong(t.external_editor_section);
+                ui.label(t.editor_help);
                 ui.text_edit_singleline(&mut self.editor);
                 ui.add_space(10.0);
 
-                ui.strong("Drives");
+                ui.strong(t.drives);
                 for d in &self.drives {
                     let mut on = !self.excluded.contains(&d.letter);
                     let mut label = volume_name(d.letter);
@@ -1603,27 +1692,28 @@ impl AnythingApp {
                 }
                 ui.add_space(10.0);
 
-                ui.strong("Index");
+                ui.strong(t.index);
                 ui.horizontal(|ui| {
-                    ui.label("Re-index on startup when older than");
-                    ui.add(egui::DragValue::new(&mut self.max_age_minutes).range(0..=MAX_AGE_LIMIT_MINUTES).suffix(" min"));
+                    ui.label(t.max_age);
+                    ui.add(egui::DragValue::new(&mut self.max_age_minutes).range(0..=MAX_AGE_LIMIT_MINUTES).suffix(t.minutes));
                 });
-                ui.weak(format!("Cache: {}", data_dir().join("index").display()));
-                if ui.button("Delete cached indexes").clicked() {
+                let cache = data_dir().join("index").display().to_string();
+                ui.weak(i18n::fill(t.cache_path, &[("path", &cache)]));
+                if ui.button(t.delete_cached_indexes).clicked() {
                     clear_cache = true;
                 }
                 ui.add_space(10.0);
 
                 // The hotkey and tray icon exist on Windows only.
                 if cfg!(windows) {
-                    ui.strong("Quick search");
+                    ui.strong(t.quick_search_section);
                     quick_toggled = ui
-                        .checkbox(&mut self.quick_search, "Search from anywhere with a hotkey")
-                        .on_hover_text("Closing the window then keeps Anything running in the notification area; use Exit to quit.")
+                        .checkbox(&mut self.quick_search, t.quick_search_checkbox)
+                        .on_hover_text(t.quick_search_help)
                         .changed();
                     ui.add_enabled_ui(self.quick_search, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Hotkey");
+                            ui.label(t.hotkey);
                             let resp = ui.add(egui::TextEdit::singleline(&mut self.hotkey_text).desired_width(140.0));
                             hotkey_lost_focus = resp.lost_focus();
                         });
@@ -1634,6 +1724,9 @@ impl AnythingApp {
                 }
             });
         self.show_settings = open;
+        if let Some(lang) = chosen_lang {
+            self.set_language(ctx, lang);
+        }
         // However Settings closed (its button, Esc), the field went with it without losing focus.
         let settings_closed = std::mem::replace(&mut self.settings_shown, open) && !open;
 
@@ -1671,35 +1764,40 @@ impl AnythingApp {
         }
         if clear_cache {
             match std::fs::remove_dir_all(data_dir().join("index")) {
-                Ok(()) => self.set_status("Deleted cached indexes; they are rebuilt on the next re-index"),
-                Err(e) => self.set_status(format!("Could not delete cache: {e}")),
+                Ok(()) => self.set_status(self.t().cache_deleted),
+                Err(e) => {
+                    let message = i18n::fill(self.t().cache_delete_failed, &[("error", &e.to_string())]);
+                    self.set_status(message);
+                }
             }
         }
     }
 
     fn help_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_help;
-        egui::Window::new("Search syntax & shortcuts")
+        let t = self.t();
+        let hotkey = self.hotkey.to_string();
+        egui::Window::new(t.help_title)
             .open(&mut open)
             .default_width(520.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let rows: &[(&str, &str)] = &[
-                        ("foo bar", "names containing foo and bar"),
-                        ("\"foo bar\"", "names containing the exact text foo bar"),
-                        ("!foo", "names not containing foo"),
-                        ("foo|bar", "names containing foo or bar"),
-                        ("*.rs   a?c", "wildcards, matched against the whole name"),
-                        ("src\\main", "a term with \\ or / matches the full path"),
-                        ("ext:pdf;docx", "file extension"),
-                        ("file:   folder:", "only files / only folders (folder:src works too)"),
-                        ("size:>100mb", "size; also >=, <, <=, 1mb..10mb, empty"),
-                        ("dm:today", "modified: today, yesterday, 24h, 7d, 2w, 1y"),
-                        ("dm:2026-01-31", "modified that day; also >date, <date, a..b"),
-                        ("regex:^a.*z$", "regular expression on the name"),
-                        ("path:foo", "match this term against the full path"),
+                        ("foo bar", t.help_and),
+                        ("\"foo bar\"", t.help_phrase),
+                        ("!foo", t.help_negation),
+                        ("foo|bar", t.help_or),
+                        ("*.rs   a?c", t.help_wildcards),
+                        ("src\\main", t.help_path_term),
+                        ("ext:pdf;docx", t.help_ext),
+                        ("file:   folder:", t.help_kind),
+                        ("size:>100mb", t.help_size),
+                        ("dm:today", t.help_dm),
+                        ("dm:2026-01-31", t.help_dm_date),
+                        ("regex:^a.*z$", t.help_regex),
+                        ("path:foo", t.help_path),
                     ];
-                    ui.strong("Search");
+                    ui.strong(t.help_search);
                     egui::Grid::new("syntax").striped(true).num_columns(2).show(ui, |ui| {
                         for (q, d) in rows {
                             ui.monospace(*q);
@@ -1708,20 +1806,20 @@ impl AnythingApp {
                         }
                     });
                     ui.add_space(10.0);
-                    ui.strong("Keyboard");
+                    ui.strong(t.help_keyboard);
                     let keys: &[(&str, &str)] = &[
-                        ("⬆ ⬇  PgUp PgDn", "move the selection"),
-                        ("Enter / double-click", "open"),
-                        ("Ctrl+Enter", "show in folder"),
-                        ("Alt+Enter", "properties"),
-                        ("F4", "edit in the preview pane"),
-                        ("Ctrl+S", "save the file being edited"),
-                        ("Ctrl+E", "open in the external editor"),
-                        ("Ctrl+Shift+C", "copy full path"),
-                        ("Ctrl+F / Esc", "focus the search box / clear it"),
-                        ("Tab", "switch between the search box and the results"),
-                        ("F2", "toggle the preview pane"),
-                        ("F5", "re-index all drives"),
+                        ("⬆ ⬇  PgUp PgDn", t.help_key_move),
+                        ("Enter / double-click", t.help_key_open),
+                        ("Ctrl+Enter", t.help_key_reveal),
+                        ("Alt+Enter", t.help_key_properties),
+                        ("F4", t.help_key_edit_inline),
+                        ("Ctrl+S", t.help_key_save),
+                        ("Ctrl+E", t.help_key_edit_external),
+                        ("Ctrl+Shift+C", t.help_key_copy_path),
+                        ("Ctrl+F / Esc", t.help_key_focus),
+                        ("Tab", t.help_key_tab),
+                        ("F2", t.help_key_preview),
+                        ("F5", t.help_key_reindex),
                     ];
                     egui::Grid::new("keys").striped(true).num_columns(2).show(ui, |ui| {
                         for (k, d) in keys {
@@ -1733,15 +1831,15 @@ impl AnythingApp {
                     // The hotkey and the bar exist on Windows only.
                     if cfg!(windows) {
                         ui.add_space(10.0);
-                        ui.strong("Quick search bar");
-                        ui.label(format!("{} opens it from anywhere (File > Settings to change or turn off).", self.hotkey));
+                        ui.strong(t.help_bar);
+                        ui.label(i18n::fill(t.help_bar_intro, &[("hotkey", &hotkey)]));
                         let bar_keys: &[(&str, &str)] = &[
-                            ("Up / Down", "move the selection"),
-                            ("Enter", "open"),
-                            ("Ctrl+Enter", "show in folder"),
-                            ("Shift+Enter", "show all results in this window"),
-                            ("Ctrl+Shift+C", "copy full path"),
-                            ("Esc", "close the bar"),
+                            ("Up / Down", t.help_key_move),
+                            ("Enter", t.help_key_open),
+                            ("Ctrl+Enter", t.help_key_reveal),
+                            ("Shift+Enter", t.help_bar_all),
+                            ("Ctrl+Shift+C", t.help_key_copy_path),
+                            ("Esc", t.help_bar_close),
                         ];
                         egui::Grid::new("bar-keys").striped(true).num_columns(2).show(ui, |ui| {
                             for (k, d) in bar_keys {
@@ -1757,7 +1855,7 @@ impl AnythingApp {
     }
 }
 
-fn show_content(ui: &mut egui::Ui, content: &mut Content) {
+fn show_content(ui: &mut egui::Ui, content: &mut Content, t: &Strings) {
     // Uploaded once; the texture is freed when the preview is replaced.
     if let Content::Image(image) = content
         && let Some(pixels) = image.pixels.take()
@@ -1767,7 +1865,7 @@ fn show_content(ui: &mut egui::Ui, content: &mut Content) {
     match &*content {
         Content::Text { text, truncated } => {
             if *truncated {
-                ui.weak("Showing the beginning of the file.");
+                ui.weak(t.showing_beginning);
             }
             egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
                 let mut view: &str = text;
@@ -1787,19 +1885,21 @@ fn show_content(ui: &mut egui::Ui, content: &mut Content) {
             }
         }
         Content::Binary(dump) => {
-            ui.weak("Binary file");
+            ui.weak(t.binary_file);
             egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
                 ui.add(egui::Label::new(RichText::new(dump).monospace()).extend());
             });
         }
         Content::Directory { entries, total } => {
-            ui.weak(format!("{} items", group_digits(*total)));
+            let count = group_digits(*total);
+            ui.weak(i18n::fill(i18n::plural(t.directory_items, *total), &[("count", &count)]));
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 for (is_dir, name) in entries {
                     ui.label(format!("{} {name}", if *is_dir { "🗀" } else { "🗋" }));
                 }
                 if *total > entries.len() {
-                    ui.weak(format!("… {} more", total - entries.len()));
+                    let more = (total - entries.len()).to_string();
+                    ui.weak(i18n::fill(t.directory_more, &[("count", &more)]));
                 }
             });
         }
@@ -1809,52 +1909,63 @@ fn show_content(ui: &mut egui::Ui, content: &mut Content) {
     }
 }
 
-fn drive_chip(ui: &mut egui::Ui, s: &crate::indexer::VolumeStatus) {
+fn drive_chip(ui: &mut egui::Ui, s: &crate::indexer::VolumeStatus, t: &Strings) {
     use std::sync::atomic::Ordering;
     let letter = volume_name(s.drive.letter);
     let progress = s.progress.load(Ordering::Relaxed);
     let total = s.total.load(Ordering::Relaxed);
     let (text, color, tip) = match &s.phase {
-        Phase::Waiting => (format!("{letter} …"), None, "Waiting".to_string()),
+        Phase::Waiting => (format!("{letter} …"), None, t.drive_waiting.to_string()),
         Phase::Indexing(Source::Mft) => {
             let pct = (progress * 100).checked_div(total).unwrap_or(0);
-            (format!("{letter} {pct}%"), None, "Reading the NTFS master file table".to_string())
+            (format!("{letter} {pct}%"), None, t.drive_reading_mft.to_string())
         }
         Phase::Indexing(Source::Walk) => (
             format!("{letter} {}", group_digits(progress)),
             None,
-            if cfg!(windows) { "Scanning folders (run as administrator for much faster indexing)" } else { "Scanning folders" }.to_string(),
+            if cfg!(windows) { t.drive_scanning_admin } else { t.drive_scanning }.to_string(),
         ),
         Phase::Ready => {
-            let mut tip = format!("{} entries", group_digits(s.entries));
+            let count = group_digits(s.entries);
+            let mut tip = i18n::fill(i18n::plural(t.drive_entries, s.entries), &[("count", &count)]);
             if let Some(src) = s.source {
-                tip.push_str(&format!(" · {}", src.label()));
+                let source = match src {
+                    Source::Mft => t.source_mft,
+                    Source::Walk => t.source_walk,
+                };
+                tip.push_str(&format!(" · {source}"));
             }
             if let Some(at) = s.built_at {
-                tip.push_str(&format!(" · indexed {}", ago(at)));
+                tip.push_str(&format!(" · {}", i18n::fill(t.drive_indexed, &[("ago", &ago(at, t))])));
             }
-            if let Some(t) = s.build_time {
-                tip.push_str(&format!(" in {:.1} s", t.as_secs_f64()));
+            if let Some(took) = s.build_time {
+                let seconds = format!("{:.1}", took.as_secs_f64());
+                tip.push_str(&format!(" · {}", i18n::fill(t.drive_build_time, &[("seconds", &seconds)])));
             }
             if s.refreshing {
-                tip.push_str(" · refreshing now");
+                tip.push_str(&format!(" · {}", t.drive_refreshing));
             }
             if s.skipped > 0 {
-                tip.push_str(&format!("\n{} items could not be read and are missing", group_digits(s.skipped)));
+                let skipped = group_digits(s.skipped);
+                let line = i18n::fill(i18n::plural(t.drive_skipped, s.skipped), &[("count", &skipped)]);
+                tip.push_str(&format!("\n{line}"));
             }
             if s.not_followed > 0 {
-                tip.push_str(&format!(
-                    "\n{} folders (links, mounted drives, system folders, repeated paths) were not entered",
-                    group_digits(s.not_followed)
-                ));
+                let folders = group_digits(s.not_followed);
+                let line = i18n::fill(i18n::plural(t.drive_not_followed, s.not_followed), &[("count", &folders)]);
+                tip.push_str(&format!("\n{line}"));
             }
             if let Some(err) = &s.cache_error {
-                tip.push_str(&format!("\nThe index could not be cached: {err}"));
+                tip.push_str(&format!("\n{}", i18n::fill(t.drive_cache_error, &[("error", err)])));
             }
             let mark = if s.refreshing { "⟳" } else { "✔" };
             (format!("{letter} {mark}"), Some(Color32::from_rgb(90, 170, 90)), tip)
         }
-        Phase::Failed(err) => (format!("{letter} ✖"), Some(ui.visuals().error_fg_color), format!("Indexing failed: {err}")),
+        Phase::Failed(err) => (
+            format!("{letter} ✖"),
+            Some(ui.visuals().error_fg_color),
+            i18n::fill(t.index_failed, &[("error", err)]),
+        ),
     };
     let mut rt = RichText::new(text).small();
     if let Some(c) = color {
@@ -1866,13 +1977,17 @@ fn drive_chip(ui: &mut egui::Ui, s: &crate::indexer::VolumeStatus) {
     }
 }
 
-fn ago(t: SystemTime) -> String {
+fn ago(t: SystemTime, s: &Strings) -> String {
     let secs = t.elapsed().unwrap_or_default().as_secs();
+    let count = |unit: u64| (secs / unit).to_string();
     match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", secs / 60),
-        3600..=86_399 => format!("{} h ago", secs / 3600),
-        _ => format!("{} days ago", secs / 86_400),
+        0..=59 => s.ago_just_now.into(),
+        60..=3599 => i18n::fill(s.ago_minutes, &[("count", &count(60))]),
+        3600..=86_399 => i18n::fill(s.ago_hours, &[("count", &count(3600))]),
+        _ => {
+            let days = secs / 86_400;
+            i18n::fill(i18n::plural(s.ago_days, days as usize), &[("count", &days.to_string())])
+        }
     }
 }
 
@@ -1964,6 +2079,7 @@ impl eframe::App for AnythingApp {
         // Not the field's text, which may be half-typed.
         storage.set_string(KEY_HOTKEY, self.hotkey.to_string());
         storage.set_string(KEY_CLOSE_NOTICE_SHOWN, if self.close_notice_shown { "1" } else { "0" }.into());
+        storage.set_string(KEY_LANG, self.lang.tag().into());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

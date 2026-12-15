@@ -210,6 +210,12 @@ them to the external editor, since those would act on a different item.
   `"C:\Program Files\Editor\editor.exe" -n`). It runs directly, not through a shell. It is never
   looked up in the current folder: relative paths are refused, and empty or relative `PATH`
   entries are skipped.
+- **Language** — English or 简体中文, also under **File → Language**. The first start follows
+  Windows; the choice is remembered and applies to the main window, the quick search bar, the
+  notification area menu, the preview pane and the status bar. Set `ANYTHING_LANG=en` or
+  `ANYTHING_LANG=zh-Hans` to override it for one run. Chinese text needs a font with Chinese
+  glyphs; Windows' Microsoft YaHei is used when present, and Settings warns when none was found.
+  The hint shown for a malformed query (`size:>10zb`) is still English.
 - **Drives** — untick a drive to stop indexing and searching it.
 - **Re-index on startup when older than** — cache age in minutes, up to 10,080 (one week); 0
   re-indexes on every start.

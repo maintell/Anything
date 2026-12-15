@@ -1,5 +1,6 @@
 //! Preview pane content and in-place text editing.
 
+use crate::i18n::{self, Lang, Strings};
 use std::collections::BinaryHeap;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -67,13 +68,11 @@ pub enum Conflict {
 
 impl Conflict {
     /// What happened, and what Overwrite would do about it (MIN-04).
-    pub fn describe(self) -> &'static str {
+    pub fn describe(self, t: &Strings) -> &'static str {
         match self {
-            Conflict::Changed => "This file was changed on disk since you opened it. Overwrite replaces those changes.",
-            Conflict::Replaced => {
-                "A different file has replaced this one on disk since you opened it. Overwrite writes into that file."
-            }
-            Conflict::Deleted => "This file was deleted on disk since you opened it. Overwrite creates it again.",
+            Conflict::Changed => t.conflict_changed,
+            Conflict::Replaced => t.conflict_replaced,
+            Conflict::Deleted => t.conflict_deleted,
         }
     }
 }
@@ -159,10 +158,14 @@ pub struct Preview {
     /// The file used both CRLF and LF; saving converts every line to one style.
     mixed_newlines: bool,
     bom: bool,
+    /// The language its messages are in; a preview is built off the UI thread, so it carries the
+    /// language it was asked for rather than reading one when it is shown.
+    lang: Lang,
 }
 
-/// A preview request: generation, path, whether it is a folder, whether it is for editing.
-type Request = (u64, PathBuf, bool, bool);
+/// A preview request: generation, path, whether it is a folder, whether it is for editing, and
+/// the language the preview's messages belong in.
+type Request = (u64, PathBuf, bool, bool, Lang);
 
 /// Serial background I/O: rapid selection changes do not spawn unbounded readers.
 pub struct PreviewLoader {
@@ -189,10 +192,13 @@ impl PreviewLoader {
                     while let Ok(newer) = rx.try_recv() {
                         request = newer;
                     }
-                    let (generation, path, is_dir, edit) = request;
+                    let (generation, path, is_dir, edit, lang) = request;
                     let stale = || newest.load(Ordering::Relaxed) != generation;
-                    let preview =
-                        if edit { Preview::load_for_edit(&path) } else { Preview::load_cancellable(&path, is_dir, &stale) };
+                    let preview = if edit {
+                        Preview::load_for_edit(&path, lang)
+                    } else {
+                        Preview::load_cancellable(&path, is_dir, &stale, lang)
+                    };
                     if tx.send((generation, preview)).is_err() {
                         break;
                     }
@@ -203,19 +209,19 @@ impl PreviewLoader {
         Self { requests, results, generation: 0, latest }
     }
 
-    pub fn submit(&mut self, path: PathBuf, is_dir: bool) {
-        self.send(path, is_dir, false);
+    pub fn submit(&mut self, path: PathBuf, is_dir: bool, lang: Lang) {
+        self.send(path, is_dir, false, lang);
     }
 
     /// Requests a file preview that is also ready for editing (see [`Preview::load_for_edit`]).
-    pub fn submit_edit(&mut self, path: PathBuf) {
-        self.send(path, false, true);
+    pub fn submit_edit(&mut self, path: PathBuf, lang: Lang) {
+        self.send(path, false, true, lang);
     }
 
-    fn send(&mut self, path: PathBuf, is_dir: bool, edit: bool) {
+    fn send(&mut self, path: PathBuf, is_dir: bool, edit: bool, lang: Lang) {
         self.generation += 1;
         self.latest.store(self.generation, Ordering::Relaxed);
-        let _ = self.requests.send((self.generation, path, is_dir, edit));
+        let _ = self.requests.send((self.generation, path, is_dir, edit, lang));
     }
 
     /// Only the most recently requested preview may replace the pane.
@@ -230,12 +236,17 @@ impl PreviewLoader {
 }
 
 impl Preview {
-    pub fn load(path: &Path, is_dir: bool) -> Preview {
-        Preview::load_cancellable(path, is_dir, &|| false)
+    /// The texts this preview writes; a preview is always built in the language it was asked for.
+    fn t(&self) -> &'static Strings {
+        self.lang.strings()
+    }
+
+    pub fn load(path: &Path, is_dir: bool, lang: Lang) -> Preview {
+        Preview::load_cancellable(path, is_dir, &|| false, lang)
     }
 
     /// Like [`Preview::load`]; a folder listing stops early once `stale` returns true.
-    pub fn load_cancellable(path: &Path, is_dir: bool, stale: &dyn Fn() -> bool) -> Preview {
+    pub fn load_cancellable(path: &Path, is_dir: bool, stale: &dyn Fn() -> bool, lang: Lang) -> Preview {
         let mut p = Preview {
             path: path.to_path_buf(),
             content: Content::Message(String::new()),
@@ -249,32 +260,31 @@ impl Preview {
             crlf: false,
             mixed_newlines: false,
             bom: false,
+            lang,
         };
         let meta = match fs::metadata(path) {
             Ok(m) => m,
             Err(e) => {
-                p.not_editable = Some("file not readable".into());
-                p.content = Content::Message(format!("Cannot read file: {e}"));
+                p.not_editable = Some(p.t().reason_not_readable.into());
+                p.content = Content::Message(i18n::fill(p.t().cannot_read_file, &[("error", &e.to_string())]));
                 return p;
             }
         };
         // Check before reading content, enumerating folders, or handing images to egui.
         // Cloud placeholders must not be downloaded just because a row was selected.
         if is_cloud_placeholder(&meta) {
-            p.not_editable = Some("not available locally".into());
-            p.content = Content::Message(
-                "Not fully available on this device. Preview skipped to avoid a cloud download. Download it in your sync app, then select another result and return.".into(),
-            );
+            p.not_editable = Some(p.t().reason_not_local.into());
+            p.content = Content::Message(p.t().cloud_placeholder.into());
             return p;
         }
-        p.content = if is_dir { load_dir(path, stale) } else { p.load_file(&meta) };
+        p.content = if is_dir { load_dir(path, stale, lang) } else { p.load_file(&meta) };
         p
     }
 
     /// Like [`Preview::load`], but a truncated text file is also read in full for editing, so
     /// that read happens on the preview thread instead of the UI thread.
-    pub fn load_for_edit(path: &Path) -> Preview {
-        let mut p = Preview::load(path, false);
+    pub fn load_for_edit(path: &Path, lang: Lang) -> Preview {
+        let mut p = Preview::load(path, false, lang);
         if p.needs_full_read() {
             match p.read_full() {
                 Ok(text) => p.edit_text = Some(text),
@@ -296,35 +306,38 @@ impl Preview {
     /// version match. The read itself stops past [`EDIT_MAX_BYTES`], even if the file grew
     /// since it was previewed. Errors are reasons for [`Preview::not_editable`].
     fn read_full(&mut self) -> Result<String, String> {
-        let file = fs::File::open(&self.path).map_err(|e| format!("file not readable ({e})"))?;
-        let meta = file.metadata().map_err(|e| format!("file not readable ({e})"))?;
+        let t = self.t();
+        let unreadable = |e: io::Error| format!("{} ({e})", t.reason_not_readable);
+        let file = fs::File::open(&self.path).map_err(unreadable)?;
+        let meta = file.metadata().map_err(unreadable)?;
         if !meta.is_file() {
-            return Err("not a regular file".into());
+            return Err(t.not_regular_file.into());
         }
         if is_cloud_placeholder(&meta) {
-            return Err("not available locally".into());
+            return Err(t.reason_not_local.into());
         }
         let mut bytes = Vec::new();
-        (&file).take(EDIT_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("file not readable ({e})"))?;
+        (&file).take(EDIT_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(unreadable)?;
         if bytes.len() as u64 > EDIT_MAX_BYTES {
-            return Err(too_large_to_edit());
+            return Err(too_large_to_edit(t));
         }
-        let version = FileVersion::of(&file, &bytes).map_err(|e| format!("file not readable ({e})"))?;
+        let version = FileVersion::of(&file, &bytes).map_err(unreadable)?;
         let (text, valid) = self.decode(&bytes, false);
         if !valid {
-            return Err("not UTF-8 text".into());
+            return Err(t.reason_not_utf8.into());
         }
         self.loaded = Some(version);
         Ok(text)
     }
 
     fn load_file(&mut self, meta: &fs::Metadata) -> Content {
+        let t = self.t();
         let ext = self.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-            self.not_editable = Some("image".into());
-            return match catch_decoder_panic(|| load_image(&self.path)) {
+            self.not_editable = Some(t.reason_image.into());
+            return match catch_decoder_panic(|| load_image(&self.path, t), t) {
                 Ok(pixels) => Content::Image(ImagePreview { pixels: Some(pixels), texture: None }),
-                Err(e) => Content::Message(format!("Cannot show image: {e}")),
+                Err(e) => Content::Message(i18n::fill(t.cannot_show_image, &[("error", &e)])),
             };
         }
 
@@ -333,12 +346,12 @@ impl Preview {
         let file = match fs::File::open(&self.path).and_then(|f| (&f).take(PREVIEW_BYTES as u64 + 1).read_to_end(&mut buf).map(|_| f)) {
             Ok(f) => f,
             Err(e) => {
-                self.not_editable = Some("file not readable".into());
-                return Content::Message(format!("Cannot read file: {e}"));
+                self.not_editable = Some(t.reason_not_readable.into());
+                return Content::Message(i18n::fill(t.cannot_read_file, &[("error", &e.to_string())]));
             }
         };
         if buf.iter().take(8192).any(|&b| b == 0) {
-            self.not_editable = Some("binary file".into());
+            self.not_editable = Some(t.reason_binary.into());
             return Content::Binary(hex_dump(&buf[..buf.len().min(4096)]));
         }
 
@@ -348,11 +361,11 @@ impl Preview {
             self.loaded = FileVersion::of(&file, &buf).ok();
         }
         if meta.len() > EDIT_MAX_BYTES {
-            self.not_editable = Some(too_large_to_edit());
+            self.not_editable = Some(too_large_to_edit(t));
         }
         let (text, valid) = self.decode(&buf, truncated);
         if !valid {
-            self.not_editable = Some("not UTF-8 text".into());
+            self.not_editable = Some(t.reason_not_utf8.into());
         }
         Content::Text { text, truncated }
     }
@@ -387,20 +400,20 @@ impl Preview {
         self.mixed_newlines.then_some(if self.crlf { "CRLF" } else { "LF" })
     }
 
-    pub fn begin_edit(&mut self) -> Result<(), String> {
+    pub fn begin_edit(&mut self, t: &Strings) -> Result<(), String> {
         // Already editing (context menu or F4 again): keep the buffer; only Reload discards it.
         if self.editing {
             return Ok(());
         }
         if let Some(reason) = &self.not_editable {
-            return Err(format!("Cannot edit inline: {reason}"));
+            return Err(i18n::fill(t.cannot_edit_inline, &[("reason", reason)]));
         }
         let Content::Text { text, truncated } = &self.content else {
-            return Err("Only text files can be edited inline".into());
+            return Err(t.only_text_editable.into());
         };
         self.buffer = if *truncated {
             // Never read here on the UI thread: `load_for_edit` reads it on the preview thread.
-            self.edit_text.take().ok_or("The whole file has not been read for editing yet")?
+            self.edit_text.take().ok_or_else(|| t.whole_file_not_read.to_owned())?
         } else {
             text.clone()
         };
@@ -457,7 +470,7 @@ impl Preview {
     /// Applies a finished save. Edits made while it ran keep the buffer dirty.
     pub fn finish_save(&mut self, done: SaveDone) -> Result<(), SaveError> {
         if done.path != self.path {
-            return Err(SaveError::Io("another item was opened while saving".into()));
+            return Err(SaveError::Io(self.t().save_race.into()));
         }
         match done.result {
             Ok(version) => {
@@ -578,12 +591,13 @@ impl SaveJob {
 
 /// Reads and decodes an image within byte, size and memory budgets. Only the first frame of an
 /// animation is decoded, and the result is scaled down to [`IMAGE_PREVIEW_SIDE`].
-fn load_image(path: &Path) -> Result<egui::ColorImage, String> {
+fn load_image(path: &Path, t: &Strings) -> Result<egui::ColorImage, String> {
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     (&file).take(IMAGE_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > IMAGE_MAX_BYTES {
-        return Err(format!("larger than {} MB", IMAGE_MAX_BYTES / (1024 * 1024)));
+        let limit = format!("{} MB", IMAGE_MAX_BYTES / (1024 * 1024));
+        return Err(i18n::fill(t.image_too_large, &[("limit", &limit)]));
     }
     let mut reader = image::ImageReader::new(io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
     let mut limits = image::Limits::default();
@@ -603,9 +617,8 @@ fn load_image(path: &Path) -> Result<egui::ColorImage, String> {
 /// Runs an image decoder on untrusted file content. A decoder that panics on a malformed file
 /// is reported like any other decoding error instead of ending the preview thread, after which
 /// no preview would load again. This relies on panics unwinding (no `panic = "abort"`).
-fn catch_decoder_panic<T>(decode: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode))
-        .unwrap_or_else(|_| Err("the image decoder failed on this file".into()))
+fn catch_decoder_panic<T>(decode: impl FnOnce() -> Result<T, String>, t: &Strings) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or_else(|_| Err(t.decoder_failed.into()))
 }
 
 /// Offline, recall-on-open or recall-on-access files (cloud and HSM placeholders) would be
@@ -736,8 +749,9 @@ fn overwrite(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Why a file over [`EDIT_MAX_BYTES`] is not edited inline.
-fn too_large_to_edit() -> String {
-    format!("larger than {} MB; use the external editor (Ctrl+E)", EDIT_MAX_BYTES / (1024 * 1024))
+fn too_large_to_edit(t: &Strings) -> String {
+    let limit = format!("{} MB", EDIT_MAX_BYTES / (1024 * 1024));
+    i18n::fill(t.reason_too_large, &[("limit", &limit)])
 }
 
 fn truncate_at_char(s: &str, max: usize) -> String {
@@ -752,17 +766,18 @@ fn truncate_at_char(s: &str, max: usize) -> String {
 /// entries in that order are kept (a max-heap of that size), so a folder with millions of
 /// entries costs `DIR_LIMIT` entries of memory while the rest are only counted. The listing
 /// stops early once `stale` says a newer preview was requested.
-fn load_dir(path: &Path, stale: &dyn Fn() -> bool) -> Content {
+fn load_dir(path: &Path, stale: &dyn Fn() -> bool, lang: Lang) -> Content {
+    let t = lang.strings();
     let rd = match fs::read_dir(path) {
         Ok(rd) => rd,
-        Err(e) => return Content::Message(format!("Cannot read folder: {e}")),
+        Err(e) => return Content::Message(i18n::fill(t.cannot_read_folder, &[("error", &e.to_string())])),
     };
     // (not a folder, lowercase name, name): ascending order is display order.
     let mut top: BinaryHeap<(bool, String, String)> = BinaryHeap::with_capacity(DIR_LIMIT + 1);
     let mut total = 0usize;
     for entry in rd.flatten() {
         if total.is_multiple_of(1024) && stale() {
-            return Content::Message("Preview cancelled".into());
+            return Content::Message(t.preview_cancelled.into());
         }
         total += 1;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -804,6 +819,11 @@ mod tests {
     use super::*;
     use std::time::SystemTime;
 
+    /// A preview read in English, whatever language this machine is set to.
+    fn load_en(path: &Path, is_dir: bool) -> Preview {
+        Preview::load(path, is_dir, Lang::En)
+    }
+
     /// Writes a fixture. The folder is shared by every run and each name belongs to one test, so
     /// a run overwrites the files of the last one instead of leaving a new folder behind.
     fn temp(name: &str, bytes: &[u8]) -> PathBuf {
@@ -818,30 +838,30 @@ mod tests {
     #[test]
     fn mixed_line_endings_are_announced() {
         let path = temp("mixed.txt", b"a\r\nb\nc\r\n");
-        let mut p = Preview::load(&path, false);
+        let mut p = load_en(&path, false);
         assert_eq!(p.mixed_newlines_saved_as(), Some("CRLF"));
-        p.begin_edit().unwrap();
+        p.begin_edit(Lang::En.strings()).unwrap();
         assert_eq!(p.buffer, "a\nb\nc\n");
         assert!(p.save(false).is_ok());
         assert_eq!(fs::read(&path).unwrap(), b"a\r\nb\r\nc\r\n");
 
         // Mostly LF: saved as LF, not converted to CRLF because of a single CRLF.
         let path = temp("mostly-lf.txt", b"a\nb\nc\r\n");
-        let mut p = Preview::load(&path, false);
+        let mut p = load_en(&path, false);
         assert_eq!(p.mixed_newlines_saved_as(), Some("LF"));
-        p.begin_edit().unwrap();
+        p.begin_edit(Lang::En.strings()).unwrap();
         assert!(p.save(false).is_ok());
         assert_eq!(fs::read(&path).unwrap(), b"a\nb\nc\n");
 
-        assert_eq!(Preview::load(&temp("only-crlf.txt", b"a\r\nb\r\n"), false).mixed_newlines_saved_as(), None);
+        assert_eq!(load_en(&temp("only-crlf.txt", b"a\r\nb\r\n"), false).mixed_newlines_saved_as(), None);
     }
 
     #[test]
     fn edits_preserve_bom_and_crlf() {
         let path = temp("crlf.txt", b"\xEF\xBB\xBFone\r\ntwo\r\n");
-        let mut p = Preview::load(&path, false);
+        let mut p = load_en(&path, false);
         assert!(matches!(&p.content, Content::Text { text, .. } if text == "one\ntwo\n"));
-        p.begin_edit().unwrap();
+        p.begin_edit(Lang::En.strings()).unwrap();
         p.buffer.push_str("three\n");
         p.dirty = true;
         assert!(p.save(false).is_ok());
@@ -854,16 +874,16 @@ mod tests {
     #[test]
     fn edit_read_is_capped_and_off_the_ui_thread() {
         let path = temp("grows.txt", &vec![b'a'; 600 * 1024]);
-        let mut p = Preview::load(&path, false);
+        let mut p = load_en(&path, false);
         assert!(p.needs_full_read());
         fs::write(&path, vec![b'b'; 2 * 1024 * 1024]).unwrap();
 
-        assert!(p.begin_edit().is_err());
+        assert!(p.begin_edit(Lang::En.strings()).is_err());
         assert!(!p.editing && p.buffer.is_empty());
         let reason = p.read_full().unwrap_err();
         assert!(reason.contains("larger than 1 MB"), "{reason}");
 
-        let p = Preview::load_for_edit(&path);
+        let p = Preview::load_for_edit(&path, Lang::En);
         assert!(!p.can_edit() && !p.needs_full_read());
         fs::remove_file(path).unwrap();
     }
@@ -873,11 +893,11 @@ mod tests {
     #[test]
     fn files_over_a_megabyte_go_to_the_external_editor() {
         let path = temp("over-edit-limit.txt", &vec![b'a'; EDIT_MAX_BYTES as usize + 1]);
-        let mut p = Preview::load_for_edit(&path);
-        let reason = p.begin_edit().unwrap_err();
+        let mut p = Preview::load_for_edit(&path, Lang::En);
+        let reason = p.begin_edit(Lang::En.strings()).unwrap_err();
         assert!(reason.contains("larger than 1 MB") && reason.contains("external editor"), "{reason}");
         fs::write(&path, vec![b'a'; EDIT_MAX_BYTES as usize]).unwrap();
-        assert!(Preview::load_for_edit(&path).begin_edit().is_ok());
+        assert!(Preview::load_for_edit(&path, Lang::En).begin_edit(Lang::En.strings()).is_ok());
         fs::remove_file(path).unwrap();
     }
 
@@ -922,9 +942,9 @@ mod tests {
         fs::write(vdir.join("report.txt."), "HIDDEN").unwrap();
 
         let path = crate::util::fs_path(&format!(r"{}\report.txt.", dir.display()));
-        let mut p = Preview::load(&path, false);
+        let mut p = load_en(&path, false);
         assert!(matches!(&p.content, Content::Text { text, .. } if text == "HIDDEN"));
-        p.begin_edit().unwrap();
+        p.begin_edit(Lang::En.strings()).unwrap();
         p.buffer.push('!');
         p.dirty = true;
         assert!(p.save(false).is_ok());
@@ -939,8 +959,8 @@ mod tests {
     #[test]
     fn grown_files_are_conflicts_and_overwrite_streams_the_backup() {
         let path = temp("save-grows.txt", b"small");
-        let mut p = Preview::load(&path, false);
-        p.begin_edit().unwrap();
+        let mut p = load_en(&path, false);
+        p.begin_edit(Lang::En.strings()).unwrap();
         p.buffer.push('!');
         let big = 9 * 1024 * 1024;
         fs::write(&path, vec![b'b'; big]).unwrap();
@@ -958,8 +978,8 @@ mod tests {
     #[test]
     fn save_jobs_run_detached_from_the_preview() {
         let path = temp("save-job.txt", b"one");
-        let mut p = Preview::load(&path, false);
-        p.begin_edit().unwrap();
+        let mut p = load_en(&path, false);
+        p.begin_edit(Lang::En.strings()).unwrap();
         p.buffer = "two".into();
         p.dirty = true;
         let job = p.save_job(false);
@@ -970,7 +990,7 @@ mod tests {
         assert!(p.dirty, "edits made during the save are still unsaved");
 
         let job = p.save_job(false);
-        let mut other = Preview::load(&temp("save-job-other.txt", b"x"), false);
+        let mut other = load_en(&temp("save-job-other.txt", b"x"), false);
         assert!(other.finish_save(job.run()).is_err());
     }
 
@@ -978,10 +998,10 @@ mod tests {
     fn large_files_are_read_in_full_for_editing() {
         let mut text = "line\r\n".repeat(100_000);
         let path = temp("large.txt", text.as_bytes());
-        let mut p = Preview::load_for_edit(&path);
+        let mut p = Preview::load_for_edit(&path, Lang::En);
         assert!(matches!(p.content, Content::Text { truncated: true, .. }));
         assert!(!p.needs_full_read());
-        p.begin_edit().unwrap();
+        p.begin_edit(Lang::En.strings()).unwrap();
         assert_eq!(p.buffer, text.replace("\r\n", "\n"));
 
         p.buffer.push_str("end\n");
@@ -995,15 +1015,15 @@ mod tests {
     #[test]
     fn re_entering_edit_keeps_unsaved_work() {
         let path = temp("reenter.txt", b"original");
-        let mut p = Preview::load(&path, false);
-        p.begin_edit().unwrap();
+        let mut p = load_en(&path, false);
+        p.begin_edit(Lang::En.strings()).unwrap();
         p.buffer = "unsaved work".into();
         p.dirty = true;
-        p.begin_edit().unwrap();
+        p.begin_edit(Lang::En.strings()).unwrap();
         assert_eq!(p.buffer, "unsaved work");
         assert!(p.dirty && p.editing);
         p.cancel_edit();
-        p.begin_edit().unwrap();
+        p.begin_edit(Lang::En.strings()).unwrap();
         assert_eq!(p.buffer, "original");
         assert!(!p.dirty);
     }
@@ -1011,8 +1031,8 @@ mod tests {
     #[test]
     fn detects_conflicting_changes_on_disk() {
         let path = temp("conflict.txt", b"a\n");
-        let mut p = Preview::load(&path, false);
-        p.begin_edit().unwrap();
+        let mut p = load_en(&path, false);
+        p.begin_edit(Lang::En.strings()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&path, b"changed elsewhere\n").unwrap();
         fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
@@ -1027,8 +1047,8 @@ mod tests {
     #[test]
     fn deleted_file_is_a_conflict() {
         let path = temp("deleted.txt", b"original");
-        let mut p = Preview::load(&path, false);
-        p.begin_edit().unwrap();
+        let mut p = load_en(&path, false);
+        p.begin_edit(Lang::En.strings()).unwrap();
         p.buffer = "replacement".into();
         fs::remove_file(&path).unwrap();
         assert!(matches!(p.save(false), Err(SaveError::Conflict(Conflict::Deleted))));
@@ -1042,8 +1062,8 @@ mod tests {
     fn same_mtime_changes_are_conflicts() {
         let path = temp("same-mtime.txt", b"original");
         let mtime = fs::metadata(&path).unwrap().modified().unwrap();
-        let mut p = Preview::load(&path, false);
-        p.begin_edit().unwrap();
+        let mut p = load_en(&path, false);
+        p.begin_edit(Lang::En.strings()).unwrap();
         p.buffer = "mine".into();
 
         fs::write(&path, b"ORIGINAL").unwrap();
@@ -1141,11 +1161,11 @@ mod tests {
     #[test]
     fn binary_and_images_are_not_editable() {
         let bin = temp("data.bin", &[0, 1, 2, 3, 255]);
-        let p = Preview::load(&bin, false);
+        let p = load_en(&bin, false);
         assert!(matches!(p.content, Content::Binary(_)));
         assert!(!p.can_edit());
         let img = temp("pic.png", &png(2, 2));
-        let p = Preview::load(&img, false);
+        let p = load_en(&img, false);
         assert!(matches!(p.content, Content::Image(_)));
         assert!(!p.can_edit());
     }
@@ -1169,7 +1189,7 @@ mod tests {
     fn images_are_decoded_locally_and_scaled() {
         // `#`, spaces and non-ASCII characters broke URI-based loading.
         let path = temp("wide #1 ünïcode.png", &png(4096, 1024));
-        match Preview::load(&path, false).content {
+        match load_en(&path, false).content {
             Content::Image(ImagePreview { pixels: Some(pixels), .. }) => assert_eq!(pixels.size, [2048, 512]),
             _ => panic!("expected a decoded image"),
         }
@@ -1179,10 +1199,10 @@ mod tests {
     #[test]
     fn oversized_or_broken_images_are_not_decoded() {
         let broken = temp("broken.png", b"not really a png");
-        assert!(matches!(Preview::load(&broken, false).content, Content::Message(m) if m.starts_with("Cannot show image")));
+        assert!(matches!(load_en(&broken, false).content, Content::Message(m) if m.starts_with("Cannot show image")));
         // A PNG header claiming more pixels than the side limit is refused before decoding.
         let huge = temp("huge.png", &png(IMAGE_MAX_SIDE + 1, 1));
-        assert!(matches!(Preview::load(&huge, false).content, Content::Message(m) if m.starts_with("Cannot show image")));
+        assert!(matches!(load_en(&huge, false).content, Content::Message(m) if m.starts_with("Cannot show image")));
         fs::remove_file(broken).unwrap();
         fs::remove_file(huge).unwrap();
     }
@@ -1191,9 +1211,9 @@ mod tests {
     /// `panic = "abort"`, the app); it is now an error shown in the pane.
     #[test]
     fn image_decoder_panics_become_errors() {
-        let result: Result<(), String> = catch_decoder_panic(|| panic!("malformed chunk"));
+        let result: Result<(), String> = catch_decoder_panic(|| panic!("malformed chunk"), Lang::En.strings());
         assert_eq!(result.unwrap_err(), "the image decoder failed on this file");
-        assert_eq!(catch_decoder_panic(|| Ok::<_, String>(7)), Ok(7));
+        assert_eq!(catch_decoder_panic(|| Ok::<_, String>(7), Lang::En.strings()), Ok(7));
     }
 
     /// MIN-01: a big folder keeps only `DIR_LIMIT` entries (still in display order) and the
@@ -1207,7 +1227,7 @@ mod tests {
             fs::write(dir.join(format!("file {i:04}.txt")), b"").unwrap();
         }
 
-        let p = Preview::load(&dir, true);
+        let p = load_en(&dir, true);
         let Content::Directory { entries, total } = p.content else { panic!("expected a folder listing") };
         assert_eq!(total, DIR_LIMIT + 6);
         assert_eq!(entries.len(), DIR_LIMIT);
@@ -1215,7 +1235,7 @@ mod tests {
         assert_eq!(entries[1].1, "file 0000.txt");
         assert_eq!(entries[DIR_LIMIT - 1].1, format!("file {:04}.txt", DIR_LIMIT - 2));
 
-        let cancelled = Preview::load_cancellable(&dir, true, &|| true);
+        let cancelled = Preview::load_cancellable(&dir, true, &|| true, Lang::En);
         assert!(matches!(cancelled.content, Content::Message(m) if m.contains("cancelled")));
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1237,12 +1257,12 @@ mod tests {
                 let _ = release_rx.recv();
             }
         });
-        loader.submit(first.clone(), false);
+        loader.submit(first.clone(), false, Lang::En);
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         fs::write(&first, b"updated preview").unwrap();
-        loader.submit(last.clone(), false);
+        loader.submit(last.clone(), false, Lang::En);
         // Returning to the same path must still discard its older result.
-        loader.submit(first.clone(), false);
+        loader.submit(first.clone(), false, Lang::En);
         assert!(loader.poll().is_none());
         release_tx.send(()).unwrap();
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1269,17 +1289,17 @@ mod tests {
             let attributes = fs::metadata(path).unwrap().file_attributes();
             // SAFETY: NUL-terminated path to a disposable test fixture.
             assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), attributes | FILE_ATTRIBUTE_OFFLINE) }, 0);
-            let mut preview = Preview::load(path, is_dir);
+            let mut preview = load_en(path, is_dir);
             // Restore before assertions so a failed check doesn't leave an offline fixture.
             // SAFETY: same NUL-terminated path as above.
             assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), attributes) }, 0);
             assert!(matches!(&preview.content, Content::Message(msg) if msg.contains("cloud download")));
             assert!(!preview.can_edit());
-            assert!(preview.begin_edit().is_err());
+            assert!(preview.begin_edit(Lang::En.strings()).is_err());
         }
-        assert!(matches!(Preview::load(&text, false).content, Content::Text { text, .. } if text == "local text"));
-        assert!(matches!(Preview::load(&image, false).content, Content::Image(_)));
-        assert!(matches!(Preview::load(&folder, true).content, Content::Directory { total: 1, .. }));
+        assert!(matches!(load_en(&text, false).content, Content::Text { text, .. } if text == "local text"));
+        assert!(matches!(load_en(&image, false).content, Content::Image(_)));
+        assert!(matches!(load_en(&folder, true).content, Content::Directory { total: 1, .. }));
         fs::remove_file(text).unwrap();
         fs::remove_file(image).unwrap();
         fs::remove_dir_all(folder).unwrap();

@@ -4,6 +4,7 @@
 | --- | --- |
 | `src/main.rs` | Window setup (`eframe`) and app icon; dispatches `--mft-helper` to the helper |
 | `src/app.rs` | The UI: search box, results table, preview/editor, status bar, settings, keys |
+| `src/i18n.rs` | Every text the interface shows: one table per language (English, Simplified Chinese), `{placeholder}` filling, the plural forms English needs, Windows language detection and the font that has Chinese glyphs |
 | `src/index.rs` | `VolumeIndex` data model, builder, sort orders, folder sizes, disk cache |
 | `src/mft.rs` | NTFS master file table reader (administrator) |
 | `src/mft_helper.rs` | The elevated helper process that runs `mft.rs` for the unelevated window, and its pipe protocol |
@@ -187,6 +188,13 @@ error for that generation; the thread keeps serving later requests. If the threa
 `egui`/`eframe` (OpenGL backend). The results table (`egui_extras::TableBuilder`) only lays out
 visible rows, so millions of results scroll smoothly. Selection is remembered by path and restored
 when new results or a new index arrive. Release builds use the Windows GUI subsystem (no console).
+
+Every text the UI shows comes from `i18n.rs`, one `Strings` table per language declared by a single
+`strings!` macro: a language that misses a field does not compile, and a test checks that each
+`{placeholder}` of one language exists in the other. The language is chosen on the first start from
+Windows (the UI language, not the region), stored under `language` and overridden for one run by
+`ANYTHING_LANG`; switching it loads the font that has Chinese glyphs and hands the new language to
+the background thread, which draws the tray menu from it.
 
 ## Quick search and running in the background
 

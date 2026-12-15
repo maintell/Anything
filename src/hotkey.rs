@@ -9,12 +9,33 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 const MOD_ALT: u32 = 0x1;
 const MOD_CONTROL: u32 = 0x2;
 const MOD_SHIFT: u32 = 0x4;
 const MOD_WIN: u32 = 0x8;
+
+/// The language of the tray menu, which the interface changes without restarting this thread.
+static TRAY_LANG: AtomicU8 = AtomicU8::new(0);
+
+/// The language the tray menu is in. Choosing a language is rare, so the thread reads it whenever
+/// the menu opens instead of being told to rebuild anything.
+fn tray_lang() -> crate::i18n::Lang {
+    match TRAY_LANG.load(Ordering::Acquire) {
+        1 => crate::i18n::Lang::ZhHans,
+        _ => crate::i18n::Lang::En,
+    }
+}
+
+/// The interface switched to `lang`; the next tray menu and the next failure message use it.
+pub fn set_tray_language(lang: crate::i18n::Lang) {
+    let code = match lang {
+        crate::i18n::Lang::ZhHans => 1,
+        crate::i18n::Lang::En => 0,
+    };
+    TRAY_LANG.store(code, Ordering::Release);
+}
 
 /// A key combination, in the terms `RegisterHotKey` takes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -57,11 +78,34 @@ fn is_function_key(key: u32) -> bool {
     (0x70..=0x87).contains(&key)
 }
 
+/// Why text is no hotkey. The words it is shown with come from the current language, so this module
+/// needs to know nothing about it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum HotkeyError {
+    MoreThanOneKey(String),
+    UnknownKey(String),
+    NoKey(String),
+    NeedsModifier,
+}
+
+impl HotkeyError {
+    /// What the settings' hotkey field says under itself.
+    pub fn text(&self, s: &crate::i18n::Strings) -> String {
+        use crate::i18n::fill;
+        match self {
+            HotkeyError::MoreThanOneKey(text) => fill(s.hotkey_more_than_one_key, &[("text", text)]),
+            HotkeyError::UnknownKey(key) => fill(s.hotkey_unknown_key, &[("key", key)]),
+            HotkeyError::NoKey(text) => fill(s.hotkey_no_key, &[("text", text)]),
+            HotkeyError::NeedsModifier => s.hotkey_needs_modifier.to_owned(),
+        }
+    }
+}
+
 impl Hotkey {
     /// Parses text like `Alt+Space` or `Ctrl+Shift+K`. Only a function key may go without Ctrl,
     /// Alt or Win: any other key, alone or with just Shift, would stop typing in every other
     /// program.
-    pub fn parse(text: &str) -> Result<Hotkey, String> {
+    pub fn parse(text: &str) -> Result<Hotkey, HotkeyError> {
         let mut modifiers = 0;
         let mut key = None;
         for part in text.split('+').map(str::trim) {
@@ -75,14 +119,14 @@ impl Hotkey {
             if let Some(m) = modifier {
                 modifiers |= m;
             } else if key.is_some() {
-                return Err(format!("“{text}” names more than one key"));
+                return Err(HotkeyError::MoreThanOneKey(text.to_owned()));
             } else {
-                key = Some(key_from_name(part).ok_or_else(|| format!("Unknown key “{part}”"))?);
+                key = Some(key_from_name(part).ok_or_else(|| HotkeyError::UnknownKey(part.to_owned()))?);
             }
         }
-        let key = key.ok_or_else(|| format!("“{text}” does not name a key"))?;
+        let key = key.ok_or_else(|| HotkeyError::NoKey(text.to_owned()))?;
         if modifiers & !MOD_SHIFT == 0 && !is_function_key(key) {
-            return Err("Add Ctrl, Alt or Win (only F1–F24 work without one)".into());
+            return Err(HotkeyError::NeedsModifier);
         }
         Ok(Hotkey { modifiers, key })
     }
@@ -204,7 +248,7 @@ mod stub {
 
 #[cfg(windows)]
 mod platform {
-    use super::{BarSignals, Event, Hotkey};
+    use super::{BarSignals, Event, Hotkey, tray_lang};
     use crate::quick_bar;
     use crossbeam_channel::{Receiver, Sender, unbounded};
     use eframe::egui;
@@ -344,7 +388,11 @@ mod platform {
             let result = if registered {
                 Ok(())
             } else {
-                Err(format!("{hotkey} is not available: {}", io::Error::last_os_error()))
+                let error = io::Error::last_os_error().to_string();
+                Err(crate::i18n::fill(
+                    tray_lang().strings().hotkey_unavailable,
+                    &[("hotkey", &hotkey.to_string()), ("error", &error)],
+                ))
             };
             self.send(Event::HotkeyRegistered(result));
         }
@@ -500,7 +548,8 @@ mod platform {
     }
 
     fn tray_menu(hwnd: HWND, (x, y): (i32, i32)) {
-        let items = [(MENU_OPEN, "Open Anything"), (MENU_SEARCH, "Quick search"), (MENU_EXIT, "Exit")];
+        let s = tray_lang().strings();
+        let items = [(MENU_OPEN, s.tray_open), (MENU_SEARCH, s.tray_search), (MENU_EXIT, s.tray_exit)];
         // SAFETY: the strings outlive the calls that read them. Taking the foreground first is what
         // Windows requires for the menu to close when the user clicks elsewhere, and the posted
         // message is its documented companion. The menu is destroyed on this thread.

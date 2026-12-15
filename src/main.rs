@@ -4,6 +4,7 @@
 mod actions;
 mod app;
 mod hotkey;
+mod i18n;
 mod index;
 mod indexer;
 mod mft;
