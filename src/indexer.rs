@@ -8,6 +8,11 @@ use crate::{mft, walk};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::BTreeMap;
 use std::fs;
+
+/// Left in an index directory while it is being written, so a build that is killed does not look
+/// like a finished one.
+const BUILD_MARKER: &str = "anything-building";
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -73,6 +78,10 @@ pub struct Indexer {
     helper: Option<Arc<MftHelper>>,
     /// Where the indexes are written: <root>/<drive>/, see [crate::tantivy_engine::location].
     root: PathBuf,
+    /// One build at a time. A scan holds a whole drive's entries in memory before they are written,
+    /// so four drives scanned at once would hold four of them: the peak, and the disk's queue, both
+    /// settle at one. A drive waiting its turn is Phase::Waiting.
+    gate: Arc<Mutex<()>>,
     notify: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -85,6 +94,7 @@ impl Indexer {
             tx,
             cancels: BTreeMap::new(),
             root,
+            gate: Arc::new(Mutex::new(())),
             elevated: is_elevated(),
             helper: None,
             notify: Arc::new(notify),
@@ -151,6 +161,7 @@ impl Indexer {
                 progress: st.progress,
                 total: st.total,
                 root: self.root.clone(),
+                gate: Arc::clone(&self.gate),
                 max_age,
                 force,
                 has_index: previous.is_some_and(|p| matches!(p.phase, Phase::Ready)),
@@ -188,6 +199,8 @@ struct Job {
     total: Arc<AtomicUsize>,
     /// Where the index of this drive is written.
     root: PathBuf,
+    /// Held while this job scans, so one drive is scanned at a time.
+    gate: Arc<Mutex<()>>,
     max_age: Duration,
     force: bool,
     /// The UI already holds an index for this drive (from an earlier pass).
@@ -225,12 +238,17 @@ impl Job {
     /// fed every record from the finished scan and dropped, so nothing of it stays in memory.
     fn write(&self, v: &VolumeIndex, dir: &std::path::Path, superseded: &dyn Fn() -> bool) -> anyhow::Result<()> {
         anyhow::ensure!(!superseded(), "cancelled");
+        // Opened first: an index of another schema is wiped here, which would take the marker with
+        // it. The marker says a build was under way, so one that is killed half done is not taken
+        // for a fresh index by the next start.
         let engine = SearchEngine::open(dir)?;
+        fs::write(dir.join(BUILD_MARKER), b"")?;
         let records = v.by_name.iter().map(|&idx| {
             let entry = v.entry(idx);
             FileRecord::new(v.full_path(idx), entry.size, entry.mtime, entry.is_dir()).with_attrs(entry.attrs)
         });
         engine.bulk_fill(records)?;
+        fs::remove_file(dir.join(BUILD_MARKER))?;
         Ok(())
     }
 
@@ -243,6 +261,10 @@ impl Job {
         if have_index && !self.force && built_within(&dir, self.max_age) {
             return;
         }
+
+        // One scan at a time (see [Indexer::gate]). Taken after the freshness check, so a drive
+        // that needs no rebuild never waits for one.
+        let _scanning = self.gate.lock().unwrap_or_else(|e| e.into_inner());
 
         let helper = self.helper.as_ref().filter(|h| h.is_alive());
         let use_mft = self.drive.is_ntfs() && (self.elevated || helper.is_some());
@@ -315,6 +337,10 @@ impl Job {
 /// Whether the index in `dir` was written within `age`: the newest file in it says when the last
 /// build finished, so no separate stamp has to be kept up to date.
 fn built_within(dir: &std::path::Path, age: Duration) -> bool {
+    // Left behind by a build that never finished: whatever is there is not a whole index.
+    if dir.join(BUILD_MARKER).exists() {
+        return false;
+    }
     let Ok(entries) = fs::read_dir(dir) else { return false };
     let mut newest: Option<SystemTime> = None;
     for entry in entries.flatten() {
