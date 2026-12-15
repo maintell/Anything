@@ -388,10 +388,14 @@ fn a_foreign_directory_is_never_wiped() {
 }
 
 #[test]
-fn the_writer_budget_is_small_and_the_index_stays_on_disk() {
-    // A sanity check on the two properties the migration is for: a bounded writer, and files
-    // rather than a heap array.
-    const { assert!(WRITER_MEMORY_BUDGET <= 30_000_000) };
+fn the_index_stays_on_disk_and_the_budgets_are_bounded() {
+    // Three properties the migration rests on: the entries end up in files rather than in a heap
+    // array, the writer that keeps a live index current stays small, and a full build — which may
+    // spend far more, since it is a one-off buffer — cannot be asked for more than its cap.
+    assert!(BatchConfig::default().memory_budget <= 30_000_000, "the batch writer stays small");
+    let build = BuildConfig::default();
+    assert!(build.memory_budget() >= WRITER_MEMORY_BUDGET);
+    assert!(build.threads >= 1 && build.threads <= 8, "threads: {}", build.threads);
     let tree = tree();
     let dir = TempDir::new();
     let engine = SearchEngine::open(dir.path()).expect("open");

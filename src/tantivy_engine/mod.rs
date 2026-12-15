@@ -28,7 +28,7 @@ mod tests;
 mod tokenizer;
 mod writer;
 
-pub use engine::{Page, SearchEngine, WRITER_MEMORY_BUDGET};
+pub use engine::{BUILD_MEMORY_PER_THREAD, BuildConfig, Page, SearchEngine, WRITER_MEMORY_BUDGET};
 pub use query::translate;
 pub use schema::{FileRecord, Fields, SCHEMA_VERSION, build_schema};
 pub use tokenizer::{MIN_GRAM, NAME_TOKENIZER};

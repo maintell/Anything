@@ -110,6 +110,28 @@ fn memory() -> (usize, usize) {
     (0, 0)
 }
 
+/// The highest committed private bytes and working set this process has reached, in bytes. Read
+/// after a phase, it is that phase's peak, because nothing before it asked for as much.
+#[cfg(windows)]
+fn peak_memory() -> (usize, usize) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: as in `memory`: a zeroed PROCESS_MEMORY_COUNTERS of the size passed in `cb`.
+    unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) == 0 {
+            return (0, 0);
+        }
+        (counters.PeakPagefileUsage as usize, counters.PeakWorkingSetSize as usize)
+    }
+}
+
+#[cfg(not(windows))]
+fn peak_memory() -> (usize, usize) {
+    (0, 0)
+}
+
 fn mib(bytes: usize) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
@@ -189,17 +211,22 @@ fn bench_synthetic_volume() {
             let entry = volume.entry(idx);
             FileRecord::new(volume.full_path(idx), entry.size, entry.mtime, entry.is_dir())
         });
-    let written = engine.bulk_fill(records).expect("fill");
+    let config = BuildConfig::from_env();
+    let written = engine.bulk_fill_with(records, config).expect("fill");
     let fill = start.elapsed();
     let (private_new, rss_new) = memory();
+    let (peak_private, peak_rss) = peak_memory();
     println!(
-        "tantivy:   fill {:.1}s ({:.0} docs/s, {written} docs), private {} (+{} over the in-memory engine), working set {}",
+        "tantivy:   fill {:.1}s ({:.0} docs/s, {written} docs), private {} (+{} over the in-memory engine), working set {}, peak private {} / working set {}",
         fill.as_secs_f64(),
         written as f64 / fill.as_secs_f64(),
         mib(private_new),
         mib(private_new.saturating_sub(private_old)),
-        mib(rss_new)
+        mib(rss_new),
+        mib(peak_private),
+        mib(peak_rss)
     );
+    println!("tantivy:   build settings: {} threads x {} (merge {})", config.threads, mib(config.memory_per_thread), config.merge);
     println!("tantivy:   index on disk {}", mib(dir_size(&dir) as usize));
 
     // ── Queries ─────────────────────────────────────────────────────────────

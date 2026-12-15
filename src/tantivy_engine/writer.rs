@@ -44,7 +44,7 @@ impl Default for BatchConfig {
         BatchConfig {
             max_batch: 1000,
             flush: Duration::from_millis(500),
-            memory_budget: 15_000_000,
+            memory_budget: super::engine::WRITER_MEMORY_BUDGET,
             queue: 8192,
         }
     }

@@ -6,6 +6,10 @@
 //! page being shown. The writer, which does need a heap budget, exists only while something is
 //! being written: [`SearchEngine::bulk_fill`] drops it (and waits for its merges) before it
 //! returns, and [`SearchEngine::writer`] hands out a [`BatchWriter`] whose thread ends with it.
+//!
+//! A full rebuild is the one place that spends memory on purpose ([`BuildConfig`]): the writer's
+//! arenas are a build-time buffer, so a build may use hundreds of megabytes for a few seconds and
+//! then give all of it back, while the index it leaves behind is still mapped from disk.
 
 use super::query::translate;
 use super::schema::{FileRecord, Fields, SCHEMA_VERSION, build_schema};
@@ -17,16 +21,88 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
 use tantivy::directory::MmapDirectory;
+use tantivy::merge_policy::NoMergePolicy;
 use tantivy::query::Query as TantivyQuery;
 use tantivy::{DocAddress, DocId, Index, IndexReader, Order, ReloadPolicy, Score, Searcher, SegmentOrdinal, SegmentReader, TantivyDocument};
 
 /// The file in an index directory that records [`SCHEMA_VERSION`].
 const VERSION_FILE: &str = "anything-schema";
 
-/// The writer's heap budget while a drive is filled. Small on purpose: the budget is a buffer,
-/// not a cache, and the point of the index is that the volume's entries are not held in the heap.
-/// Tantivy splits it over its writer threads, so 15 MB is one thread.
+/// The smallest writer budget Tantivy accepts, and what [`BatchWriter`] uses for incremental
+/// updates: a buffer large enough to batch a few thousand documents, small enough to forget about.
 pub const WRITER_MEMORY_BUDGET: usize = 15_000_000;
+
+/// What one indexing thread may buffer during a build. Together with [`BuildConfig::threads`] this
+/// decides how many segments a build writes: a volume fits in one round when
+/// `threads * BUILD_MEMORY_PER_THREAD` covers it, and then nothing has to be merged.
+///
+/// 64 MiB × the two threads below is 128 MiB for a whole build, which measured 26 s and a 295 MiB
+/// peak for a million files. Doubling the budget only bought a quarter of the time (see
+/// `docs/tantivy-migration.md` §6), hence the modest default.
+pub const BUILD_MEMORY_PER_THREAD: usize = 64 << 20;
+
+/// The most a build may buffer in total, whatever the environment asks for.
+const MAX_BUILD_BUDGET: usize = 4 << 30;
+
+/// How a full rebuild writes its index.
+///
+/// The defaults are measured on a million files (see `docs/tantivy-migration.md` §6): a build is
+/// bound by its **total** buffer, not by the thread count, so two threads with 64 MiB each (128 MiB
+/// together) write a handful of large segments instead of dozens of small ones, and nothing is
+/// merged afterwards. `ANYTHING_BUILD_THREADS`, `ANYTHING_BUILD_MB` (per thread) and
+/// `ANYTHING_BUILD_MERGE=1` override them — a machine with memory to spare can halve the build
+/// time with four times the buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct BuildConfig {
+    /// Indexer threads. Each one buffers its own [`BuildConfig::memory_per_thread`] and writes its
+    /// own segment, so raising this alone raises the number of segments too.
+    pub threads: usize,
+    /// Memory each thread may buffer before it flushes a segment.
+    pub memory_per_thread: usize,
+    /// Whether segments may be merged while the build runs. Off by default: a first build has
+    /// nothing to merge *with*, and merging rewrites exactly the bytes that were just written.
+    pub merge: bool,
+}
+
+impl Default for BuildConfig {
+    fn default() -> BuildConfig {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 2);
+        BuildConfig { threads, memory_per_thread: BUILD_MEMORY_PER_THREAD, merge: false }
+    }
+}
+
+impl BuildConfig {
+    /// [`BuildConfig::default`] with `ANYTHING_BUILD_THREADS`, `ANYTHING_BUILD_MB` and
+    /// `ANYTHING_BUILD_MERGE` applied. A value that would cost gigabytes is capped rather than
+    /// trusted: a typo in an environment variable should slow a build down, not exhaust the
+    /// machine.
+    pub fn from_env() -> BuildConfig {
+        let default = BuildConfig::default();
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let threads = std::env::var("ANYTHING_BUILD_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(default.threads)
+            .clamp(1, cores.saturating_mul(2));
+        let memory_per_thread = std::env::var("ANYTHING_BUILD_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|mb| mb.saturating_mul(1 << 20))
+            .map(|bytes| bytes.max(WRITER_MEMORY_BUDGET))
+            .unwrap_or(default.memory_per_thread)
+            .min(MAX_BUILD_BUDGET / threads);
+        let merge = match std::env::var("ANYTHING_BUILD_MERGE") {
+            Ok(value) => matches!(value.trim(), "1" | "true" | "yes"),
+            Err(_) => default.merge,
+        };
+        BuildConfig { threads, memory_per_thread, merge }
+    }
+
+    /// The writer's total budget, which Tantivy splits over the threads.
+    pub fn memory_budget(&self) -> usize {
+        self.threads.max(1) * self.memory_per_thread
+    }
+}
 
 /// What a query returned: how many documents match in total, and the records of one page of them.
 pub struct Page {
@@ -107,9 +183,24 @@ impl SearchEngine {
     }
 
     /// Replaces the whole index with `records` and returns how many were written. This is the
-    /// full-scan path: one writer, one commit, and no writer left behind.
+    /// full-scan path: one writer, one commit, and no writer left behind. The settings come from
+    /// [`BuildConfig::from_env`].
     pub fn bulk_fill(&self, records: impl IntoIterator<Item = FileRecord>) -> tantivy::Result<usize> {
-        let mut writer = self.index.writer(WRITER_MEMORY_BUDGET)?;
+        self.bulk_fill_with(records, BuildConfig::from_env())
+    }
+
+    /// [`SearchEngine::bulk_fill`] with explicit build settings.
+    ///
+    /// A build on an empty index keeps the segments its threads write and never merges them: a
+    /// merge would rewrite exactly the bytes that were just written, and the segments are
+    /// searchable as they are. A build over an index that already holds documents does merge, so
+    /// that the documents it deleted are reclaimed rather than left behind as tombstones.
+    pub fn bulk_fill_with(&self, records: impl IntoIterator<Item = FileRecord>, config: BuildConfig) -> tantivy::Result<usize> {
+        let existing = self.reader.searcher().num_docs();
+        let mut writer = self.index.writer_with_num_threads(config.threads.max(1), config.memory_budget())?;
+        if existing == 0 && !config.merge {
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+        }
         writer.delete_all_documents()?;
         let mut written = 0;
         for record in records {

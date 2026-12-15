@@ -106,8 +106,12 @@ query.
 The rest of the design:
 
 - `MmapDirectory::open`, never `RamDirectory`.
-- `index.writer(WRITER_MEMORY_BUDGET)` (15 MB) while a volume is being filled, then
-  `wait_merging_threads()` and the writer dropped, so no write buffer outlives the build.
+- `BuildConfig` — the writer only: 2 threads × 64 MB by default while a volume is being filled
+  (128 MB in total), then `wait_merging_threads()` and the writer dropped, so no write buffer
+  outlives the build. A build on an empty index keeps `NoMergePolicy`, because a merge would rewrite
+  exactly the bytes it had just written; a build over an index that already holds documents merges,
+  so the documents it deleted are reclaimed. `ANYTHING_BUILD_THREADS`, `ANYTHING_BUILD_MB` and
+  `ANYTHING_BUILD_MERGE=1` tune all three — §6 has the curve that chose the defaults.
 - `reader_builder().reload_policy(ReloadPolicy::OnCommitWithDelay)` for the UI, manual `reload()`
   for tests.
 - `BatchWriter`: channel + 500 ms timer or 1000 changes, then one `delete_term` + `add_document`
@@ -136,58 +140,95 @@ that they return the same number of hits for every query first (`same` = yes bel
 build time, private bytes, working set, index size and query latency.
 
 Measured on 2026-12-15, Windows 11, one 1 025 000-entry volume (1 000 000 files in 25 000 folders,
-names of ~20 characters, 24 words, 12 extensions, three CJK/accented names):
+names of ~20 characters, 24 words, 12 extensions, three CJK/accented names). Both engines in one
+process, the Tantivy one with the default [`BuildConfig`](../src/tantivy_engine/engine.rs):
 
 | | in-memory | Tantivy |
 | --- | --- | --- |
-| Build | 1.1 s | open 0.14 s + fill **451.8 s** (2 269 docs/s) |
-| Private bytes, the index held | +120.8 MiB (122.1 MiB in total) | +6.9 MiB over that same 122.1 MiB |
-| Working set, the index held | 106.0 MiB | 114.7 MiB (the writer is dropped before this is read) |
-| Index on disk | 122.1 MiB snapshot | **331.1 MiB** (≈339 B/entry) |
-| After 30 queries | — | private 190.1 MiB (+68.0 MiB), working set 373.0 MiB |
+| Build | 1.2 s | open 0.2 s + fill **22.9 s** (44 822 docs/s) |
+| Private bytes, the index held | +121.8 MiB (123.1 MiB in total) | **+3.2 MiB** over that same 123.1 MiB |
+| Peak private bytes while building | — | 294.6 MiB (see below) |
+| Working set, the index held | 107.1 MiB | 111.6 MiB (the writer is dropped before this is read) |
+| Index on disk | 123.1 MiB snapshot | **334.8 MiB** (≈342 B/entry) |
+| After 30 queries | — | private 165.9 MiB (+42.8 MiB), working set 349.2 MiB |
 
-The heap goal is met and then some: the engine holds 7 MiB instead of 121 MiB, because the entries
-are in mapped segment files. The rest of the numbers are the price, and two of them are large.
+The heap goal is met and then some: the engine holds 3 MiB instead of 122 MiB, because the entries
+are in mapped segment files. The price is the disk (2.7× the heap it replaces) and the peak the
+build itself reaches.
 
 **Queries: the structured ones win, common substrings lose.**
 
 | query | hits | in-memory, all hits | Tantivy, first 100 |
 | --- | --- | --- | --- |
-| `report` | 82 783 | 21.7 ms | 188.3 ms |
-| `invoice` | 82 503 | 20.3 ms | 175.8 ms |
-| `draft` | 214 017 | 20.4 ms | 466.6 ms |
-| `report !draft` | 68 025 | 21.3 ms | 181.6 ms |
-| `*.json` | 83 236 | 43.8 ms | 279.3 ms |
-| `report2026` (3 hits) | 3 | 21.6 ms | **0.05 ms** |
-| `ext:rs` | 83 104 | 20.6 ms | **4.8 ms** |
-| `ext:pdf size:>1mb` | 62 413 | 20.9 ms | **6.6 ms** |
-| `size:>2mb` | 500 064 | 9.9 ms | 10.1 ms |
-| `dm:>2025-01-01` | 0 | 5.5 ms | **0.13 ms** |
+| `report` | 82 783 | 16.0 ms | 179.7 ms |
+| `invoice` | 82 503 | 14.9 ms | 168.4 ms |
+| `draft` | 214 017 | 14.0 ms | 463.2 ms |
+| `report !draft` | 68 025 | 16.6 ms | 170.1 ms |
+| `*.json` | 83 236 | 27.6 ms | 242.8 ms |
+| `report2026` (3 hits) | 3 | 17.5 ms | **0.07 ms** |
+| `ext:rs` | 83 104 | 13.7 ms | **5.4 ms** |
+| `ext:pdf size:>1mb` | 62 413 | 15.9 ms | **6.6 ms** |
+| `size:>2mb` | 500 064 | 8.7 ms | 9.8 ms |
+| `dm:>2025-01-01` | 0 | 4.9 ms | **0.13 ms** |
 
 The old engine costs the same whatever the query is: it walks a precomputed sort order once, in
 parallel. The new one pays for what it actually matches, which is why a rare term or a filter is
-1 000× and 4× faster, and why a substring that half the volume matches is 9-23× slower.
+250× and 2.5× faster, and why a substring that half the volume matches is 11-33× slower.
 
-The two rows that are cheap isolate the cost: `report2026` (three hits) at 0.05 ms is the gram query
-and the top-100 sort, and `size:>2mb` (500 064 hits, no confirmation, still sorted) at 10.1 ms is
-the same path over half a million documents. The 180-470 ms of the common substrings is therefore
+The two rows that are cheap isolate the cost: `report2026` (three hits) at 0.07 ms is the gram query
+and the top-100 sort, and `size:>2mb` (500 064 hits, no confirmation, still sorted) at 9.8 ms is
+the same path over half a million documents. The 170-460 ms of the common substrings is therefore
 the confirmation of the needle: ~2.3 µs per candidate, because `engine::search` materialises the
 **stored document** for every candidate before the check runs. That is the one fix step 2 must make:
 confirm against the `name_lower` / `path_lower` fast field, which is a docvalue read instead of
 a stored-document decode, before any of this is put in front of a keystroke.
 
-**Building the index is now the expensive part of the app.** 451.8 s of wall clock for 98 s of CPU:
-the process is waiting on 331 MiB of segment writes and merges, not on parsing. A full scan of a
-million files therefore costs minutes where it used to cost a second, and the 5 M-file drives
-Everything users have would cost tens of minutes. This is not a reason to reject the index — a
-memory-mapped index is exactly why the heap stops growing with the drive — but it does mean the
-migration cannot stop at step 2: without an incremental feed (USN journal or `ReadDirectoryChangesW`
-into `BatchWriter`) the app would re-read every drive for minutes at a time.
+### What the 451 s build actually was
 
-**The index is 2.7× the heap it replaces.** 331 MiB on disk against 121 MiB of heap per million
-entries, and 373 MiB of working set once every page has been touched. Disk is the cheaper resource
+The first settings were the ones the brief asked for — `index.writer(15_000_000)`, which Tantivy
+turns into **one** thread because 15 MB is exactly its minimum budget per thread. With a 15 MB
+buffer the writer flushed a segment every ~14 MB, so a million files became dozens of small
+segments, and `LogMergePolicy` merged them again and again: the same documents were written several
+times. The process used 22 % of one core over 452 s of wall clock, which is what ruled out parsing
+and the CPU and pointed at the flushing and the merging.
+
+The same volume with other settings, one run each:
+
+| build settings | buffer | fill | docs/s | peak private | index on disk |
+| --- | --- | --- | --- | --- | --- |
+| 1 × 15 MB, merging (the first version) | 15 MB | 324.8 s (451.8 s on a busier machine) | 3 156 | 169.7 MiB | 331.1 MiB |
+| 1 × 128 MB, no merging | 128 MB | 25.8 s | 39 700 | — | 327.6 MiB |
+| 2 × 64 MB, no merging (**the default now**) | 128 MB | 22.9-26.2 s | 39 000-44 800 | 294.6 MiB | 334.8 MiB |
+| 2 × 128 MB, no merging | 256 MB | 19.7 s | 52 161 | 449.0 MiB | 328.8 MiB |
+| 4 × 128 MB, no merging | 512 MB | 16.6 s | 61 696 | 761.8 MiB | 332.2 MiB |
+
+Three things fall out of it:
+
+- **The total buffer decides the time, not the thread count.** 128 MB takes ~26 s whether it is one
+  thread or two, because what a build waits for is how often the writer flushes a segment, not CPU.
+  More threads only pay off once each of them has memory to work with.
+- **Merging during a build is only a problem when the segments are small.** With 128 MB per thread
+  there are too few segments for `LogMergePolicy` to merge anything (4 × 128 MB with merging
+  allowed measured 18.4 s against 16.6 s without), so the win came from the buffer, not from
+  `NoMergePolicy`. Both are kept: the policy costs nothing and guarantees no rewrite.
+- **Memory buys little after 128 MB.** Four times the buffer takes the build from 26 s to 17 s and
+  the peak from 295 MiB to 762 MiB. Hence the modest default, and the environment knobs
+  (`ANYTHING_BUILD_THREADS`, `ANYTHING_BUILD_MB`, `ANYTHING_BUILD_MERGE`) for machines that would
+  rather spend memory.
+
+The peak includes the 122.1 MiB in-memory volume the benchmark keeps alive for comparison, so a
+build's own spike is about 170 MiB at the default. It is freed before `bulk_fill` returns — the
+index afterwards costs 3.2 MiB of heap — but it is real: a machine with very little memory should
+lower `ANYTHING_BUILD_MB` rather than trust the default.
+
+**A million files now cost 23 s**, so a 5 M-file drive costs about two minutes and 1.7 GiB of index.
+That makes the incremental feed of step 2 worth having rather than urgent: a cold start is a few
+seconds of a background thread, not a reason to keep the app unusable.
+
+**The index is 2.7× the heap it replaces.** 334.8 MiB on disk against 123.1 MiB of heap per million
+entries, and 349 MiB of working set once every page has been touched. Disk is the cheaper resource
 here, but it is per drive, it is written on every rebuild, and it is what a user on a slow disk or
-with an antivirus that scans new files will feel (the 23 % CPU duty cycle above is that machine).
+with an antivirus that scans new files will feel.
 
 
 ## 7. Operating the index

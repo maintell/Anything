@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- A full index build writes with two threads and 64 MB each instead of one thread with 15 MB, and it
+  no longer merges the segments it has just written. On a million files the build drops from
+  325-452 s to 23 s at a 295 MiB peak, and the index it leaves behind is unchanged (~335 MiB on
+  disk, 3.2 MiB of heap). `ANYTHING_BUILD_THREADS`, `ANYTHING_BUILD_MB` and `ANYTHING_BUILD_MERGE`
+  tune it; `docs/tantivy-migration.md` has the measured curve.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added
