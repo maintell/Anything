@@ -1240,8 +1240,8 @@ impl AnythingApp {
             }
             widgets.hovered.weak_bg_fill = p.hover;
             widgets.active.weak_bg_fill = p.press;
-            ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
-            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
         }
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button(t.menu_file, |ui| {

@@ -37,6 +37,15 @@ All notable changes to this project are documented here. The format follows
   that is 3.07 GiB in one place instead of an index per drive. The old cache path line is gone from
   Settings, and *Delete the indexes* now clears both that old cache directory and `.anything`.
 
+## [0.3.1] - 2026-12-15
+
+### Changed
+
+- Result rows are 26 px again (they grew to 32 with the 15 px text) and the header 28 px: a file
+  list is read in columns of many rows, so every spare pixel in a row costs a row of results.
+- The top menu has 6 px between items instead of 2, with 10 px of padding inside each, so the four
+  menus read as four targets rather than as one strip of text.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

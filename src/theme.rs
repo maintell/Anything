@@ -107,10 +107,11 @@ pub const BODY: f32 = 15.0;
 pub const SMALL: f32 = 13.0;
 pub const HEADING: f32 = 17.0;
 pub const MONO: f32 = 13.0;
-/// A table row: text plus enough air to click it.
-pub const ROW_HEIGHT: f32 = 32.0;
+/// A table row: the text plus the padding a pointer needs, and no more — a file list is read in
+/// columns of many rows, so every spare pixel per row costs one row of results.
+pub const ROW_HEIGHT: f32 = 26.0;
 /// The height of the header above the results.
-pub const HEADER_HEIGHT: f32 = 30.0;
+pub const HEADER_HEIGHT: f32 = 28.0;
 /// The search field, the one place the window asks for input.
 pub const SEARCH_HEIGHT: f32 = 40.0;
 
