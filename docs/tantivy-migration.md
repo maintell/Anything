@@ -150,11 +150,12 @@ on this machine vary by ±20 % between runs, so the shapes matter more than the 
 | Private bytes, the index held | +121.8 MiB (123.1 MiB in total) | **+4.4 MiB** over that same 123.1 MiB |
 | Peak private bytes while building | — | 294.9 MiB (see below) |
 | Working set, the index held | 107.1 MiB | 112.0 MiB (the writer is dropped before this is read) |
-| Index on disk | 123.1 MiB snapshot | **334.4 MiB** (≈342 B/entry) |
+| Index on disk | 123.1 MiB snapshot | **235.6 MiB** (≈230 B/entry) |
 | After 30 queries | — | private 157.2 MiB (+34.1 MiB), working set 340.6 MiB |
 
 The heap goal is met and then some: the engine holds 4 MiB instead of 122 MiB, because the entries
-are in mapped segment files. The price is the disk (2.7× the heap it replaces) and the peak the
+are in mapped segment files. The price is the disk (1.9× the heap it replaces, see below) and the
+peak the
 build itself reaches.
 
 **Queries: the structured ones win, common substrings lose.**
@@ -254,11 +255,49 @@ build's own spike is about 170 MiB at the default. It is freed before `bulk_fill
 index afterwards costs 4.4 MiB of heap — but it is real: a machine with very little memory should
 lower `ANYTHING_BUILD_MB` rather than trust the default.
 
-**A million files now cost 23-26 s**, so a 5 M-file drive costs about two minutes and 1.7 GiB of
+**A million files now cost 23-26 s**, so a 5 M-file drive costs about two minutes and 1.2 GiB of
 index. That makes the incremental feed of step 2 worth having rather than urgent: a cold start is a
 few seconds of a background thread, not a reason to keep the app unusable.
 
-**The index is 2.7× the heap it replaces.** 334.4 MiB on disk against 123.1 MiB of heap per million
+### What the index is made of, and what can still be saved
+
+The benchmark prints the per-component, per-field breakdown (`print_space_breakdown`), so a schema
+change can be aimed at the part that actually costs. On the million-file volume, before and after
+compressing the document store:
+
+| component | field | uncompressed | with LZ4 |
+| --- | --- | --- | --- |
+| store | `path` + `name` | 178.9 MiB | **78.3 MiB** |
+| fast field | `path_lower` | 29.4 MiB | 29.4 MiB |
+| term dictionary | `path` | 27.6 MiB | 27.6 MiB |
+| term dictionary | `path_lower` | 27.6 MiB | 27.6 MiB |
+| postings | `name` (the 3-grams) | 18.7 MiB | 19.3 MiB |
+| fast field | `name_lower` | 11.7 MiB | 11.8 MiB |
+| term dictionary | `name_lower` | 9.6 MiB | 9.8 MiB |
+| term dictionary | `name_raw` | 9.6 MiB | 9.8 MiB |
+| fieldnorms | seven fields | 7.0 MiB | 7.0 MiB |
+| everything else | | ~21 MiB | ~21 MiB |
+| **total** | | **334.8 MiB** | **235.6 MiB** |
+
+Two things were surprising. The **document store was more than half of the index** — the 3-gram
+postings, which the design worried about, are 8 %. And compressing the store (LZ4, the default once
+Tantivy's `lz4-compression` feature is on) takes the whole index down 30 % with no measurable change
+in build time (23.3 s) or peak memory (295.7 MiB).
+
+What is left, biggest first. Only the third row is free of a behaviour change:
+
+| lever | saves | costs |
+| --- | --- | --- |
+| stop indexing `path`, keep it stored | 30.3 MiB | the upsert key has to move to `path_lower`, which is unique only on a case-insensitive volume (fine on NTFS, not on Linux/macOS) |
+| stop indexing `path_lower`, keep the fast field | 30.3 MiB | a path substring becomes a scan with a per-document check |
+| store `path` only, derive `name` from it | ~26 MiB | nothing: `name` is the last component of `path` |
+| drop `name_raw` | 12.5 MiB | *Match case* substrings become a scan with a check |
+| stop indexing `name_lower`, keep the fast field | 12.5 MiB | needles of one or two characters become a scan |
+
+The free one takes a million files to about 210 MiB; all of them reach 130-150 MiB at the price of
+four scans that the in-memory engine would also do for those queries.
+
+**The index is 1.9× the heap it replaces.** 235.6 MiB on disk against 123.1 MiB of heap per million
 entries, and 341 MiB of working set once every page has been touched. Disk is the cheaper resource
 here, but it is per drive, it is written on every rebuild, and it is what a user on a slow disk or
 with an antivirus that scans new files will feel.
@@ -266,10 +305,38 @@ with an antivirus that scans new files will feel.
 
 ## 7. Operating the index
 
-**Where it lives.** `<data dir>/index-tantivy/<drive>/`, one directory per volume: `C/`, `D/` …
-The data dir is the one the app already uses for its cache (`%LOCALAPPDATA%\Anything` on Windows,
-`$XDG_CACHE_HOME/anything` on Linux, `~/Library/Caches/Anything` on macOS). Each directory holds
-ordinary Tantivy segments plus one small file, `anything-schema`, containing `SCHEMA_VERSION`.
+**Where it lives.** `<index root>/<drive>/`, one directory per volume: `C/`, `D/` … The default root
+is the data dir the app already uses for its cache (`%LOCALAPPDATA%\Anything` on Windows,
+`$XDG_CACHE_HOME/anything` on Linux, `~/Library/Caches/Anything` on macOS), under `index-tantivy`.
+Each directory holds ordinary Tantivy segments plus one small file, `anything-schema`, containing
+`SCHEMA_VERSION`.
+
+The root is worth choosing rather than inheriting, for three reasons:
+
+- **Queries read the index, not the volume.** A page fault on an SSD is ~0.1 ms; the same fault on a
+  spinning disk is 5-10 ms, and a query touches many pages. Indexing a drive whose files live on an
+  HDD is better served by an index on an SSD than by one next to the files.
+- **The index is relocatable.** Tantivy names its segment files relative to the directory and
+  `anything-schema` is a plain number, so a whole `<drive>/` directory can be moved and opened
+  elsewhere — worth knowing before laying 5 GB of indexes on a volume that is nearly full.
+- **The directory must be excluded from the index.** If it sits inside an indexed volume it is
+  itself an entry, and every rebuild rewrites the segment files it contains: the walk and the MFT
+  reader have to skip it, the same way they skip `$Recycle.Bin`.
+
+Measured on the machine this was developed on — four volumes, 16.7 M entries:
+
+| volume | entries | medium | index at 230 B/entry |
+| --- | --- | --- | --- |
+| `C:` | 2.72 M | NVMe SSD, 11.1 GB free | 0.58 GiB |
+| `D:` | 2.38 M | SATA SSD, 2.3 GB free | 0.51 GiB |
+| `E:` | 4.80 M | the same SATA SSD, 51.3 GB free | 1.03 GiB |
+| `F:` | 6.84 M | 1 TB HDD, 21.7 GB free | 1.47 GiB |
+| total | 16.7 M | | **3.59 GiB** |
+
+That answers "one index per partition?" with *no*: all four belong on `E:`. It is an SSD with room,
+`D:` shares its device and has 1.5 % free, `C:` is the system volume at 4.8 %, and `F:`'s index on
+its HDD would pay a seek per page fault. Storing only `path` (§6) would take the total to about
+3.2 GiB.
 
 **Version upgrades and rebuilds.** `SearchEngine::open` decides between three cases:
 

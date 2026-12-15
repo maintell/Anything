@@ -148,6 +148,45 @@ fn dir_size(dir: &Path) -> u64 {
         .sum()
 }
 
+/// Prints what the index on disk is made of, per component and per field: the term dictionaries,
+/// the postings, the fast fields and the document store, largest first. This is the budget that
+/// decides what a schema change can save, so it is printed with every run.
+fn print_space_breakdown(engine: &SearchEngine) {
+    use std::collections::BTreeMap;
+    fn add(
+        parts: &mut BTreeMap<(String, String), u64>,
+        component: &str,
+        fields: &tantivy::space_usage::PerFieldSpaceUsage,
+    ) {
+        for field in fields.fields() {
+            *parts.entry((component.to_string(), field.field_name().to_string())).or_default() +=
+                field.total().get_bytes();
+        }
+    }
+    let Ok(reader) = engine.index().reader() else { return };
+    let Ok(usage) = reader.searcher().space_usage() else { return };
+    let mut parts: BTreeMap<(String, String), u64> = BTreeMap::new();
+    for segment in usage.segments() {
+        add(&mut parts, "termdict", segment.termdict());
+        add(&mut parts, "postings", segment.postings());
+        add(&mut parts, "fastfields", segment.fast_fields());
+        add(&mut parts, "fieldnorms", segment.fieldnorms());
+        *parts.entry(("store".to_string(), "-".to_string())).or_default() += segment.store().total().get_bytes();
+    }
+    let total: u64 = parts.values().sum();
+    let mut rows: Vec<((String, String), u64)> = parts.into_iter().collect();
+    rows.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    println!("\n{:<12} {:<12} {:>10} {:>7}", "component", "field", "size", "share");
+    for ((component, field), bytes) in rows {
+        if bytes == 0 {
+            continue;
+        }
+        let share = if total > 0 { 100.0 * bytes as f64 / total as f64 } else { 0.0 };
+        println!("{component:<12} {field:<12} {:>10} {:>6.1}%", mib(bytes as usize), share);
+    }
+    println!("{:<12} {:<12} {:>10}", "", "total", mib(total as usize));
+}
+
 const BENCH_QUERIES: [&str; 10] = [
     "report",
     "invoice",
@@ -228,6 +267,7 @@ fn bench_synthetic_volume() {
     );
     println!("tantivy:   build settings: {} threads x {} (merge {})", config.threads, mib(config.memory_per_thread), config.merge);
     println!("tantivy:   index on disk {}", mib(dir_size(&dir) as usize));
+    print_space_breakdown(&engine);
 
     // ── Queries ─────────────────────────────────────────────────────────────
     // The old engine is timed as the UI uses it: every hit, fully sorted. The new one is timed as

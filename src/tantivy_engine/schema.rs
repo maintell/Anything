@@ -12,10 +12,13 @@ use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
 };
 
-/// Bumped whenever the fields below change. An index directory written under another version is
-/// dropped and rebuilt: Tantivy can open an older schema, but a missing or renamed field would
-/// fail at query time, so the engine refuses to guess.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Bumped whenever the fields below change, or the way the index stores them. An index directory
+/// written under another version is dropped and rebuilt: Tantivy can open an older schema, but a
+/// missing or renamed field, or a document store written with another compression, would fail at
+/// query time, so the engine refuses to guess.
+///
+/// 2: the document store is compressed (LZ4), decided when the index is created.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// The handles of the schema's fields.
 #[derive(Clone, Copy, Debug)]

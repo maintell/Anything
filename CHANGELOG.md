@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The index compresses its document store with LZ4 (Tantivy's `lz4-compression` feature, on by
+  default once enabled). On a million files that takes the store from 179 MiB to 78 MiB and the whole
+  index from 335 MiB to 236 MiB, with no measurable change in build time or peak memory.
+  `SCHEMA_VERSION` is now 2, so an index written by an earlier build is dropped and rebuilt.
+  `docs/tantivy-migration.md` §6 prints the per-field breakdown and lists what is left to save.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

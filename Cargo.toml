@@ -24,7 +24,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 memchr = "2.8"
 raw-window-handle = "0.6"
 regex = "1.11"
-tantivy = { version = "0.27.0", default-features = false, features = ["mmap"] }
+tantivy = { version = "0.27.0", default-features = false, features = ["mmap", "lz4-compression"] }
 
 # The Win32 calls are made on Windows only.
 [target.'cfg(windows)'.dependencies]
