@@ -44,8 +44,9 @@ Anything is one of the open-source desktop apps from [Pierruno](https://pierruno
   | `jpg\|png` | either term |
   | `regex:^\d{4}-` | names matching a regular expression |
 
-- **Preview and edit.** Text files open in an inline editor (Ctrl+S saves, keeping the encoding and
-  line endings); images, hex dumps and folder listings preview too.
+- **Preview and edit.** Source, config and log files open in an inline editor (Ctrl+S saves, keeping
+  the byte-order mark and line endings); previews read UTF-8, UTF-16 and GB18030, show an
+  executable's file and product versions, and images, hex dumps and folder listings preview too.
 - **Shell actions.** Open, show in folder, Properties, copy path, open in an external editor.
 - **Quick search bar (Windows).** Press **Alt+Space** anywhere for a launcher-style search box that
   ranks programs and close matches first. Anything keeps running in the notification area when

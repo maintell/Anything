@@ -182,6 +182,10 @@ pub struct Strings {
     // ── Preview pane ──
     pub select_to_preview: &'static str,
     pub indexed_by: &'static str,
+    /// `{encoding}` — how a text file was decoded, shown when it is not plain UTF-8.
+    pub encoding: &'static str,
+    pub file_version: &'static str,
+    pub product_version: &'static str,
     pub source_mft: &'static str,
     pub source_walk: &'static str,
     pub edit: &'static str,
@@ -414,6 +418,9 @@ strings! {
     // ── Preview pane ──
     select_to_preview: "Select a result to preview it here." / "选择一个结果即可在此预览。",
     indexed_by: "{size} · {date} · indexed by {source}" / "{size} · {date} · 索引方式：{source}",
+    encoding: "encoding: {encoding}" / "编码：{encoding}",
+    file_version: "file version" / "文件版本",
+    product_version: "product version" / "产品版本",
     source_mft: "NTFS MFT" / "NTFS 主文件表",
     source_walk: "folder scan" / "文件夹扫描",
     edit: "✏ Edit" / "✏ 编辑",
@@ -443,7 +450,7 @@ strings! {
     reason_image: "image" / "图片",
     reason_binary: "binary file" / "二进制文件",
     reason_too_large: "larger than {limit}; use the external editor (Ctrl+E)" / "超过 {limit}，请用外部编辑器（Ctrl+E）",
-    reason_not_utf8: "not UTF-8 text" / "不是 UTF-8 文本",
+    reason_not_utf8: "the editor writes UTF-8, and this file is in another encoding" / "编辑器按 UTF-8 保存，而这个文件是别的编码",
     cannot_read_file: "Cannot read file: {error}" / "无法读取文件：{error}",
     cannot_read_folder: "Cannot read folder: {error}" / "无法读取文件夹：{error}",
     cannot_show_image: "Cannot show image: {error}" / "无法显示图片：{error}",
@@ -668,24 +675,37 @@ const MONO_FONTS: &[&str] = &[
 /// names, and a Chinese name in an English window has to draw like any other.
 pub fn install_fonts(ctx: &egui::Context, lang: Lang) -> bool {
     let mut fonts = egui::FontDefinitions::default();
-    let mut load = |family: egui::FontFamily, candidates: &[String], front: bool| -> Option<String> {
+    // `every_face`: a `.ttc` holds several faces, and the second one is usually the UI cut of the
+    // family (Microsoft YaHei UI, which is drawn for small sizes, next to Microsoft YaHei). Both
+    // are registered so the UI cut is used where the file has it and the plain one fills in
+    // everywhere else.
+    let mut load = |family: egui::FontFamily, candidates: &[String], every_face: bool, front: bool| -> Option<String> {
         let (path, bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok().map(|b| (path.clone(), b)))?;
-        let name = path.clone();
-        fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-        let order = fonts.families.entry(family).or_default();
-        if front {
-            order.insert(0, name.clone());
-        } else {
-            order.push(name.clone());
+        let faces: Vec<u32> = match every_face && path.to_ascii_lowercase().ends_with(".ttc") {
+            true => vec![1, 0],
+            false => vec![0],
+        };
+        let mut first = None;
+        for index in faces {
+            let name = format!("{path}#{index}");
+            let data = egui::FontData::from_blob(std::sync::Arc::new(bytes.clone()), index);
+            fonts.font_data.insert(name.clone(), std::sync::Arc::new(data));
+            let order = fonts.families.entry(family.clone()).or_default();
+            if front {
+                order.insert(0, name.clone());
+            } else {
+                order.push(name.clone());
+            }
+            first.get_or_insert(name);
         }
-        Some(name)
+        first
     };
-    load(egui::FontFamily::Proportional, &font_paths(UI_FONTS), true);
-    load(egui::FontFamily::Monospace, &font_paths(MONO_FONTS), true);
+    load(egui::FontFamily::Proportional, &font_paths(UI_FONTS), true, true);
+    load(egui::FontFamily::Monospace, &font_paths(MONO_FONTS), true, true);
     // Behind the built-in fonts, so Latin text keeps its shape and Chinese finds a glyph here.
-    let cjk = load(egui::FontFamily::Proportional, &font_paths(CJK_FONTS), false);
+    let cjk = load(egui::FontFamily::Proportional, &font_paths(CJK_FONTS), true, false);
     if cjk.is_some() {
-        load(egui::FontFamily::Monospace, &font_paths(CJK_FONTS), false);
+        load(egui::FontFamily::Monospace, &font_paths(CJK_FONTS), true, false);
     }
     ctx.set_fonts(fonts);
     cjk.is_some() || !lang.needs_cjk()

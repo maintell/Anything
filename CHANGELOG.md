@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+### Added
+
+- Executables and libraries show their **file version** and **product version** in the preview, the
+  two numbers Windows puts on the Details tab, read from the file's own version resource.
+- Text previews say which encoding they were read with (UTF-8, UTF-8 BOM, UTF-16 LE/BE, GB18030),
+  and a file that is not UTF-8 is decoded as GB18030 instead of being shown as replacement
+  characters: Chinese text in a GBK file reads as Chinese. Editing still writes UTF-8, and the pane
+  says so rather than offering a button that would change the file's encoding.
+- Control characters in a text file — an escape byte in a log, a stray NUL — are drawn as `·` and a
+  tab as four spaces, instead of as boxes no font can draw. What is saved is still the file's own
+  text.
+- Source, markup, config and log extensions are always read as text, whatever bytes are in them; a
+  file with no extension to go on still has to look like text to be shown as text.
+
+### Changed
+
+- Body text is 15 px (was 14) with rows at 32 px: at 1x a 14 px stem is one pixel with an
+  anti-aliased neighbour, where 15 px gives two, which is what stops the text looking chipped.
+  Glyphs are no longer rasterised at sub-pixel offsets, and Chinese is drawn with Microsoft YaHei
+  UI, the cut of the family that is drawn for interfaces.
+- The status bar is one row: the drive pills and the text beside them share a height and are
+  centred in it, the footer has air above and below instead of touching the window's rounded
+  corner, and the spinner that sat between two pills is gone — the dot on the pill already says
+  what the drive is doing.
+
 ## [0.2.0] - 2026-12-15
 
 ### Fixed

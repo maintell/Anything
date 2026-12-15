@@ -148,6 +148,18 @@ Select a file to preview it. Text files show their first 512 KB. Images (PNG, JP
 ICO, WebP) up to 64 MB and 16,384 pixels per side are shown scaled to fit; animations show their
 first frame.
 
+- **What counts as text.** Source code, markup, config and log files are always read as text —
+  `.c`, `.java`, `.php`, `.json`, `.log` and the rest — whatever bytes they hold. A file with no
+  extension to go on is read as text when it has no NUL byte in its first 8 KB; everything else
+  gets the hex dump.
+- **Encodings.** Text is decoded as UTF-8, UTF-16 (with a byte-order mark) or GB18030, in that
+  order, and the preview says which one when it is not plain UTF-8 (`encoding: GB18030`). Chinese
+  text in a GBK file reads as Chinese. Editing writes UTF-8, so a file in another encoding is shown
+  but not edited in place — its Edit button says why.
+- **Control characters** — an escape byte in a log, a stray NUL — are drawn as `·`, and a tab as
+  four spaces. Saving an edited file still writes its own bytes; only the display is cleaned up.
+- **Executables and libraries** show their **file version** and **product version** under the
+  size and date, the same two numbers Windows shows on the Details tab.
 - **✏ Edit** (or F4) turns the preview into an editor for files up to 1 MB that are UTF-8 text;
   open larger files in the external editor (Ctrl+E).
   **Ctrl+S** saves. The file's byte-order mark and Windows (`CRLF`) line endings are kept. A file

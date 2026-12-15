@@ -100,17 +100,23 @@ impl Palette {
     }
 }
 
-/// Body text, and the sizes derived from it.
-pub const BODY: f32 = 14.0;
-pub const SMALL: f32 = 12.0;
+/// Body text, and the sizes derived from it. At 1x, a 15 px stem is two pixels wide with one of
+/// anti-aliasing either side, where 14 px gives an uneven one-or-two: the extra pixel is what makes
+/// the text stop looking chipped.
+pub const BODY: f32 = 15.0;
+pub const SMALL: f32 = 13.0;
 pub const HEADING: f32 = 17.0;
 pub const MONO: f32 = 13.0;
 /// A table row: text plus enough air to click it.
-pub const ROW_HEIGHT: f32 = 30.0;
+pub const ROW_HEIGHT: f32 = 32.0;
 /// The height of the header above the results.
 pub const HEADER_HEIGHT: f32 = 30.0;
 /// The search field, the one place the window asks for input.
-pub const SEARCH_HEIGHT: f32 = 38.0;
+pub const SEARCH_HEIGHT: f32 = 40.0;
+
+/// The height of one control in the status bar: the drive pills and the text beside them. Sharing
+/// it is what keeps the row on one line instead of the pills sitting a pixel proud of the text.
+pub const CHIP_HEIGHT: f32 = 22.0;
 
 /// Installs the palette, the type scale and the spacing for both themes. Editing the system's
 /// light or dark mode takes effect on the next frame, since both are set here.
@@ -180,6 +186,9 @@ fn dress(v: &mut egui::Visuals, p: &Palette) {
     };
 
     v.selection = egui::style::Selection { bg_fill: p.accent_soft, stroke: Stroke::new(1.0, p.accent) };
+    // Each glyph lands on a whole pixel: sub-pixel bins smooth the spacing between letters, but at
+    // 1x they blur every stem, and a file list is read glyph by glyph.
+    v.text_options.subpixel_binning = false;
     v.hyperlink_color = p.accent;
     v.warn_fg_color = p.warn;
     v.error_fg_color = p.bad;
@@ -306,6 +315,24 @@ pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
     response
 }
 
+/// A text run in the status bar, centred in a [`CHIP_HEIGHT`] row so that it lines up with the
+/// pills beside it whatever its own size.
+pub fn line(ui: &mut Ui, text: RichText) -> Response {
+    let galley = egui::WidgetText::RichText(std::sync::Arc::new(text)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Body,
+    );
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(galley.size().x, CHIP_HEIGHT), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let color = ui.visuals().text_color();
+        let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+        ui.painter().galley(pos, galley, color);
+    }
+    response
+}
+
 /// A quiet pill in the status bar: `text`, optionally led by a dot of `dot`, with a hairline
 /// instead of a box.
 pub fn chip(ui: &mut Ui, text: &str, dot: Option<Color32>) -> Response {
@@ -313,17 +340,23 @@ pub fn chip(ui: &mut Ui, text: &str, dot: Option<Color32>) -> Response {
     let font = FontId::new(SMALL, FontFamily::Proportional);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, p.ink2);
     let dot_width = if dot.is_some() { 10.0 } else { 0.0 };
-    let padding = Vec2::new(7.0, 3.0);
-    let size = Vec2::new(galley.size().x + dot_width + padding.x * 2.0, galley.size().y + padding.y * 2.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let padding = 7.0;
+    let width = galley.size().x + dot_width + padding * 2.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, CHIP_HEIGHT), egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         let fill = if response.hovered() { p.hover } else { Color32::TRANSPARENT };
-        ui.painter().rect(rect, CornerRadius::same(9), fill, Stroke::new(1.0, p.stroke), StrokeKind::Inside);
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(CHIP_HEIGHT as u8 / 2),
+            fill,
+            Stroke::new(1.0, p.stroke),
+            StrokeKind::Inside,
+        );
         if let Some(color) = dot {
-            let center = egui::pos2(rect.left() + padding.x + 2.5, rect.center().y);
+            let center = egui::pos2(rect.left() + padding + 2.5, rect.center().y);
             ui.painter().circle_filled(center, 3.0, color);
         }
-        let text_pos = egui::pos2(rect.left() + padding.x + dot_width, rect.center().y - galley.size().y / 2.0);
+        let text_pos = egui::pos2(rect.left() + padding + dot_width, rect.center().y - galley.size().y / 2.0);
         ui.painter().galley(text_pos, galley, p.ink2);
     }
     response
@@ -332,7 +365,7 @@ pub fn chip(ui: &mut Ui, text: &str, dot: Option<Color32>) -> Response {
 /// A vertical rule between two groups in a bar.
 pub fn divider(ui: &mut Ui) {
     let p = Palette::of_ui(ui);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 14.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 12.0), egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(rect, CornerRadius::ZERO, p.stroke);
     }

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
+use encoding_rs::{GB18030, UTF_16BE, UTF_16LE};
 
 /// Bytes shown when previewing (not editing) a text file.
 const PREVIEW_BYTES: usize = 512 * 1024;
@@ -19,6 +20,50 @@ const PREVIEW_BYTES: usize = 512 * 1024;
 pub const EDIT_MAX_BYTES: u64 = 1024 * 1024;
 const DIR_LIMIT: usize = 1000;
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "ico", "webp"];
+
+/// Extensions whose files are text whatever bytes are in them: source, markup, config and logs.
+/// A log with a stray NUL, a source file kept in GBK, a file with a control character in it — all
+/// of them are read here, not dumped as hex.
+const TEXT_EXTENSIONS: &[&str] = &[
+    "txt", "text", "log", "log1", "out", "md", "markdown", "mdown", "rst", "adoc", "asciidoc", "csv", "tsv", "json",
+    "jsonc", "json5", "yaml", "yml", "toml", "ini", "cfg", "conf", "config", "properties", "env", "xml", "html",
+    "htm", "xhtml", "shtml", "svg", "css", "scss", "sass", "less", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts",
+    "tsx", "vue", "svelte", "astro", "rs", "c", "h", "cc", "cp", "cpp", "cxx", "c++", "hh", "hpp", "hxx", "h++",
+    "cs", "csx", "java", "kt", "kts", "scala", "groovy", "gradle", "clj", "cljs", "py", "pyi", "pyx", "rb", "rake",
+    "php", "phtml", "pl", "pm", "lua", "go", "swift", "m", "mm", "dart", "ex", "exs", "erl", "hrl", "hs", "lhs",
+    "ml", "mli", "fs", "fsx", "fsi", "vb", "vbs", "asm", "s", "sql", "sh", "bash", "zsh", "fish", "ksh", "ps1",
+    "psm1", "psd1", "bat", "cmd", "awk", "sed", "make", "mk", "cmake", "ninja", "patch", "diff", "proto",
+    "graphql", "gql", "tf", "tfvars", "hcl", "nix", "plist", "reg", "manifest", "service", "desktop", "url", "vtt",
+    "srt", "ass", "tex", "bib", "sty", "cls", "po", "pot", "strings", "gitignore", "gitattributes", "gitmodules",
+    "editorconfig", "dockerignore", "npmignore", "htaccess",
+];
+
+/// Files that are text without an extension to say so.
+const TEXT_NAMES: &[&str] = &[
+    "makefile",
+    "gnumakefile",
+    "dockerfile",
+    "containerfile",
+    "cmakelists.txt",
+    "license",
+    "licence",
+    "copying",
+    "readme",
+    "changelog",
+    "authors",
+    "contributing",
+    "hosts",
+    "fstab",
+    "crontab",
+    "vagrantfile",
+    "jenkinsfile",
+    "procfile",
+];
+
+/// Extensions of Windows executables and libraries, whose file and product versions the shell
+/// shows in its Properties dialog.
+const EXECUTABLE_EXTENSIONS: &[&str] = &["exe", "dll", "sys", "ocx", "cpl", "scr", "drv", "efi", "mui", "ax", "com"];
+
 /// Largest image file that is previewed.
 const IMAGE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest image width or height that is decoded.
@@ -32,7 +77,10 @@ const STALE_BACKUP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub enum Content {
     Text {
+        /// The file's own text, decoded: what the editor writes back.
         text: String,
+        /// The same text as the pane draws it: tabs expanded, control characters made visible.
+        shown: String,
         /// Only the first [`PREVIEW_BYTES`] were read.
         truncated: bool,
     },
@@ -40,6 +88,49 @@ pub enum Content {
     Binary(String),
     Directory { entries: Vec<(bool, String)>, total: usize },
     Message(String),
+}
+
+/// How a text file's bytes were read. Shown in the pane when it is not UTF-8, so a reader who sees
+/// Chinese where there should be Chinese knows what was assumed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Encoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    Gb18030,
+}
+
+impl Encoding {
+    /// The name to show; the encoding's own name, not a translated one.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Utf8Bom => "UTF-8 BOM",
+            Self::Utf16Le => "UTF-16 LE",
+            Self::Utf16Be => "UTF-16 BE",
+            Self::Gb18030 => "GB18030",
+        }
+    }
+
+    /// Whether editing it can write the bytes back unchanged. The editor writes UTF-8 (with or
+    /// without the BOM it came with); the other encodings are read-only for now.
+    pub fn is_utf8(self) -> bool {
+        matches!(self, Self::Utf8 | Self::Utf8Bom)
+    }
+}
+
+/// The version resource of a Windows executable: what the shell shows on the Details tab.
+#[derive(Clone, Default, Debug)]
+pub struct VersionInfo {
+    pub file: String,
+    pub product: String,
+}
+
+impl VersionInfo {
+    fn is_empty(&self) -> bool {
+        self.file.is_empty() && self.product.is_empty()
+    }
 }
 
 /// An image decoded on the preview thread (first frame only, scaled to fit the pane). The UI
@@ -158,6 +249,10 @@ pub struct Preview {
     /// The file used both CRLF and LF; saving converts every line to one style.
     mixed_newlines: bool,
     bom: bool,
+    /// How the text was decoded; `None` for anything that is not text.
+    encoding: Option<Encoding>,
+    /// The file's version resource, for a Windows executable or library.
+    version: Option<VersionInfo>,
     /// The language its messages are in; a preview is built off the UI thread, so it carries the
     /// language it was asked for rather than reading one when it is shown.
     lang: Lang,
@@ -241,6 +336,16 @@ impl Preview {
         self.lang.strings()
     }
 
+    /// How the text was decoded, for the pane to show when it is not UTF-8.
+    pub fn encoding(&self) -> Option<Encoding> {
+        self.encoding.filter(|e| *e != Encoding::Utf8 || self.bom)
+    }
+
+    /// The executable's file and product versions, when the file has a version resource.
+    pub fn version(&self) -> Option<&VersionInfo> {
+        self.version.as_ref()
+    }
+
     pub fn load(path: &Path, is_dir: bool, lang: Lang) -> Preview {
         Preview::load_cancellable(path, is_dir, &|| false, lang)
     }
@@ -260,6 +365,8 @@ impl Preview {
             crlf: false,
             mixed_newlines: false,
             bom: false,
+            encoding: None,
+            version: None,
             lang,
         };
         let meta = match fs::metadata(path) {
@@ -322,7 +429,7 @@ impl Preview {
             return Err(too_large_to_edit(t));
         }
         let version = FileVersion::of(&file, &bytes).map_err(unreadable)?;
-        let (text, valid) = self.decode(&bytes, false);
+        let (text, _, valid) = self.decode(&bytes, false);
         if !valid {
             return Err(t.reason_not_utf8.into());
         }
@@ -341,6 +448,10 @@ impl Preview {
             };
         }
 
+        // The version resource is read for every file that can have one, hex dump or not: an
+        // executable is usually shown as bytes, and its versions are the reason to look at it.
+        self.version = version_info(&self.path).filter(|v| !v.is_empty());
+
         // One byte more than is shown tells whether the file is longer, whatever `meta` says now.
         let mut buf = Vec::with_capacity(PREVIEW_BYTES.min(meta.len() as usize) + 1);
         let file = match fs::File::open(&self.path).and_then(|f| (&f).take(PREVIEW_BYTES as u64 + 1).read_to_end(&mut buf).map(|_| f)) {
@@ -350,7 +461,7 @@ impl Preview {
                 return Content::Message(i18n::fill(t.cannot_read_file, &[("error", &e.to_string())]));
             }
         };
-        if buf.iter().take(8192).any(|&b| b == 0) {
+        if buf.iter().take(8192).any(|&b| b == 0) && !is_text_like(&self.path, &buf) {
             self.not_editable = Some(t.reason_binary.into());
             return Content::Binary(hex_dump(&buf[..buf.len().min(4096)]));
         }
@@ -363,32 +474,54 @@ impl Preview {
         if meta.len() > EDIT_MAX_BYTES {
             self.not_editable = Some(too_large_to_edit(t));
         }
-        let (text, valid) = self.decode(&buf, truncated);
-        if !valid {
+        let (text, shown, valid) = self.decode(&buf, truncated);
+        if !valid && self.not_editable.is_none() {
             self.not_editable = Some(t.reason_not_utf8.into());
         }
-        Content::Text { text, truncated }
+        Content::Text { text, shown, truncated }
     }
 
-    /// Decodes bytes as UTF-8 (lossy for display); records BOM and line-ending style.
-    fn decode(&mut self, bytes: &[u8], truncated: bool) -> (String, bool) {
-        let (bom, body) = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
-            Some(rest) => (true, rest),
-            None => (false, bytes),
+    /// Decodes bytes into the file's own text and the text the pane draws; records the encoding,
+    /// the BOM and the line-ending style. The second value is whether writing it back as UTF-8
+    /// reproduces the file, which is what editing needs.
+    fn decode(&mut self, bytes: &[u8], truncated: bool) -> (String, String, bool) {
+        let (encoding, body) = detect(bytes);
+        let (decoded, valid) = match encoding {
+            Encoding::Utf8 | Encoding::Utf8Bom => match std::str::from_utf8(body) {
+                Ok(s) => (s.to_string(), true),
+                // A truncated preview may cut a multi-byte character in half.
+                Err(e) if truncated && e.error_len().is_none() => {
+                    (String::from_utf8_lossy(&body[..e.valid_up_to()]).into_owned(), true)
+                }
+                Err(_) => (String::from_utf8_lossy(body).into_owned(), false),
+            },
+            Encoding::Utf16Le | Encoding::Utf16Be => {
+                let decoder = if encoding == Encoding::Utf16Le { UTF_16LE } else { UTF_16BE };
+                let (text, _, had_errors) = decoder.decode(body);
+                (text.into_owned(), had_errors && !truncated)
+            }
+            Encoding::Gb18030 => {
+                let (text, _, had_errors) = GB18030.decode(body);
+                // GB18030 is the goal: a file that is neither valid UTF-8 nor decodable as GB18030
+                // is shown as UTF-8 with replacement characters rather than as somebody else's text.
+                if had_errors && !truncated {
+                    self.encoding = Some(Encoding::Utf8);
+                    let text = String::from_utf8_lossy(body).into_owned();
+                    return (text.clone(), shown_text(&text), false);
+                }
+                (text.into_owned(), false)
+            }
         };
-        self.bom = bom;
-        let (text, valid) = match std::str::from_utf8(body) {
-            Ok(s) => (s.to_string(), true),
-            // A truncated preview may cut a multi-byte character in half.
-            Err(e) if truncated && e.error_len().is_none() => (String::from_utf8_lossy(&body[..e.valid_up_to()]).into_owned(), true),
-            Err(_) => (String::from_utf8_lossy(body).into_owned(), false),
-        };
+        self.encoding = Some(encoding);
+        self.bom = encoding == Encoding::Utf8Bom;
         // Mixed files are saved with their more common ending; the editor says so up front.
-        let crlf = text.matches("\r\n").count();
-        let lf = text.matches('\n').count() - crlf;
+        let crlf = decoded.matches("\r\n").count();
+        let lf = decoded.matches('\n').count() - crlf;
         self.crlf = crlf > 0 && crlf >= lf;
         self.mixed_newlines = crlf > 0 && lf > 0;
-        (if crlf > 0 { text.replace("\r\n", "\n") } else { text }, valid)
+        let text = if crlf > 0 { decoded.replace("\r\n", "\n") } else { decoded };
+        let shown = shown_text(&text);
+        (text, shown, valid && encoding.is_utf8())
     }
 
     pub fn can_edit(&self) -> bool {
@@ -408,7 +541,7 @@ impl Preview {
         if let Some(reason) = &self.not_editable {
             return Err(i18n::fill(t.cannot_edit_inline, &[("reason", reason)]));
         }
-        let Content::Text { text, truncated } = &self.content else {
+        let Content::Text { text, truncated, .. } = &self.content else {
             return Err(t.only_text_editable.into());
         };
         self.buffer = if *truncated {
@@ -478,7 +611,11 @@ impl Preview {
                 let saved = done.saved;
                 self.dirty = self.editing && (self.buffer.len() != saved.len || text_hash(&self.buffer) != saved.hash);
                 self.conflict = None;
-                self.content = Content::Text { text: saved.shown, truncated: saved.truncated };
+                self.content = Content::Text {
+                    shown: shown_text(&saved.shown),
+                    text: saved.shown,
+                    truncated: saved.truncated,
+                };
                 Ok(())
             }
             Err(e) => {
@@ -791,6 +928,116 @@ fn load_dir(path: &Path, stale: &dyn Fn() -> bool, lang: Lang) -> Content {
     }
     let entries = top.into_sorted_vec().into_iter().map(|(not_dir, _, name)| (!not_dir, name)).collect();
     Content::Directory { entries, total }
+}
+
+/// The encoding a file's first bytes claim, and the bytes left to decode once the BOM is off.
+fn detect(bytes: &[u8]) -> (Encoding, &[u8]) {
+    for (bom, encoding) in [
+        (b"\xEF\xBB\xBF".as_slice(), Encoding::Utf8Bom),
+        (b"\xFF\xFE".as_slice(), Encoding::Utf16Le),
+        (b"\xFE\xFF".as_slice(), Encoding::Utf16Be),
+    ] {
+        if let Some(rest) = bytes.strip_prefix(bom) {
+            return (encoding, rest);
+        }
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => (Encoding::Utf8, bytes),
+        // A preview cut in the middle of a character is still UTF-8.
+        Err(e) if e.error_len().is_none() => (Encoding::Utf8, bytes),
+        // Everything likely to hold Chinese text that is not UTF-8 is GBK, which GB18030 contains.
+        Err(_) => (Encoding::Gb18030, bytes),
+    }
+}
+
+/// The text as the pane draws it: tabs become spaces and every other control character a `·`, so a
+/// stray NUL or an escape byte reads as a placeholder instead of as a box the font cannot draw.
+/// What the editor holds, and what saving writes, is still the file's own text.
+fn shown_text(text: &str) -> String {
+    if !text.chars().any(|c| c != '\n' && c.is_control()) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    for c in text.chars() {
+        match c {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            c if c.is_control() => out.push('·'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether a file is read as text: source, markup, config and log files always are, whatever bytes
+/// they hold, and so is anything else that has no NUL in its first 8 KiB.
+fn is_text_like(path: &Path, sample: &[u8]) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if TEXT_EXTENSIONS.contains(&ext.as_str()) || TEXT_NAMES.contains(&name.as_str()) {
+        return true;
+    }
+    !sample.contains(&0)
+}
+
+/// The version resource of a Windows executable or library. The shell's Details tab reads the same
+/// block; Anything shows the two versions in the preview instead of asking the user to right-click.
+#[cfg(windows)]
+fn version_info(path: &Path) -> Option<VersionInfo> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if !EXECUTABLE_EXTENSIONS.contains(&ext.as_str()) {
+        return None;
+    }
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() };
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+
+    let mut ignored = 0u32;
+    // SAFETY: `file` is a NUL-terminated wide string and `ignored` is a valid out-pointer.
+    let size = unsafe { GetFileVersionInfoSizeW(file.as_ptr(), &mut ignored) };
+    if size == 0 {
+        return None;
+    }
+    let mut block = vec![0u8; size as usize];
+    // SAFETY: `block` is `size` bytes, which is what the call is told, and it only writes within it.
+    if unsafe { GetFileVersionInfoW(file.as_ptr(), 0, size, block.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+
+    // The first translation gives the language and code page the strings below are filed under.
+    let mut value: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut len = 0u32;
+    let translation = wide(r"\VarFileInfo\Translation");
+    // SAFETY: `block` is a valid version block and `translation` a NUL-terminated sub-block name;
+    // the call only writes the pointer and length of a range inside `block`.
+    let found = unsafe { VerQueryValueW(block.as_ptr().cast(), translation.as_ptr(), &mut value, &mut len) };
+    if found == 0 || value.is_null() || len < 4 {
+        return None;
+    }
+    // SAFETY: the call reported at least two 16-bit words at `value`.
+    let (language, code_page) = unsafe { (*(value as *const u16), *((value as *const u16).add(1))) };
+
+    let read = |name: &str| -> String {
+        let key = wide(&format!(r"\StringFileInfo\{language:04x}{code_page:04x}\{name}"));
+        let mut value: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        // SAFETY: as above: a sub-block name into a block this function owns, and an out-range.
+        let found = unsafe { VerQueryValueW(block.as_ptr().cast(), key.as_ptr(), &mut value, &mut len) };
+        if found == 0 || value.is_null() || len == 0 {
+            return String::new();
+        }
+        // SAFETY: a string sub-block is `len` UTF-16 code units, terminator included.
+        let units = unsafe { std::slice::from_raw_parts(value as *const u16, len as usize) };
+        String::from_utf16_lossy(units).trim_end_matches('\0').trim().to_owned()
+    };
+    Some(VersionInfo { file: read("FileVersion"), product: read("ProductVersion") })
+}
+
+#[cfg(not(windows))]
+fn version_info(_path: &Path) -> Option<VersionInfo> {
+    None
 }
 
 /// Classic 16-bytes-per-row dump: offset, hex bytes, printable ASCII. Written straight into one
@@ -1308,6 +1555,66 @@ mod tests {
     /// Recall-on-open placeholders were opened and read, which downloads them. Only a sync
     /// provider can set the attribute, so the check is tested on attribute values.
     #[cfg(windows)]
+    /// A file kept in GBK reads as Chinese: those bytes are not UTF-8, and a preview of them used
+    /// to be replacement characters.
+    #[test]
+    fn gbk_text_reads_as_chinese() {
+        let path = temp("gbk.txt", b"\xD6\xD0\xCE\xC4");
+        let p = load_en(&path, false);
+        assert!(matches!(&p.content, Content::Text { shown, .. } if shown == "中文"));
+        assert_eq!(p.encoding(), Some(Encoding::Gb18030));
+        // Saving writes UTF-8, so a GBK file is shown but not edited in place.
+        assert!(p.not_editable.is_some());
+    }
+
+    #[test]
+    fn utf16_with_a_bom_reads_as_text() {
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "hi 中文".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let path = temp("utf16.txt", &bytes);
+        let p = load_en(&path, false);
+        assert!(matches!(&p.content, Content::Text { shown, .. } if shown == "hi 中文"));
+        assert_eq!(p.encoding(), Some(Encoding::Utf16Le));
+    }
+
+    /// A NUL or an escape byte inside a log is drawn as a placeholder instead of as a box, and the
+    /// text that would be saved keeps the file's own bytes.
+    #[test]
+    fn control_characters_are_made_visible() {
+        let path = temp("control.txt", b"a\x07b\x00c\td\n");
+        let p = load_en(&path, false);
+        let Content::Text { text, shown, .. } = &p.content else { panic!("text expected") };
+        assert_eq!(shown, "a·b·c    d\n");
+        assert_eq!(text, "a\x07b\x00c\td\n");
+    }
+
+    /// Source, markup, config and log files are text even when a byte in them is not.
+    #[test]
+    fn source_files_are_text_whatever_bytes_they_hold() {
+        let path = temp("main.c", b"int main(void) {\n\0 return 0;\n}\n");
+        assert!(matches!(load_en(&path, false).content, Content::Text { .. }));
+        // A file with no extension and no text to go on is still a hex dump.
+        let path = temp("blob", b"\x00\x01\x02");
+        assert!(matches!(load_en(&path, false).content, Content::Binary(_)));
+    }
+
+    /// What Windows shows on an executable's Details tab, read for the preview instead.
+    #[cfg(windows)]
+    #[test]
+    fn an_executable_reports_its_versions() {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:/Windows".into());
+        let notepad = PathBuf::from(windir).join("System32").join("notepad.exe");
+        if !notepad.exists() {
+            return;
+        }
+        let v = version_info(&notepad).expect("notepad.exe has a version resource");
+        assert!(!v.file.is_empty(), "{v:?}");
+        assert!(!v.product.is_empty(), "{v:?}");
+        assert!(version_info(&temp("plain.txt", b"hi")).is_none());
+    }
+
     #[test]
     fn every_placeholder_attribute_skips_the_preview() {
         use windows_sys::Win32::Storage::FileSystem::{

@@ -1216,7 +1216,7 @@ impl AnythingApp {
             ui.style_mut().visuals.widgets.active.bg_stroke = Stroke::NONE;
             let toggle = |ui: &mut egui::Ui, on: &mut bool, label: &str, tip: &str| {
                 let (fill, color) = if *on { (p.accent_soft, p.accent) } else { (Color32::TRANSPARENT, p.ink3) };
-                let button = egui::Button::new(RichText::new(label).monospace().size(11.5).color(color))
+                let button = egui::Button::new(RichText::new(label).monospace().size(theme::SMALL).color(color))
                     .fill(fill)
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(6))
@@ -1237,7 +1237,7 @@ impl AnythingApp {
                 egui::TextEdit::singleline(&mut self.query)
                     .id(id)
                     .hint_text(t.search_hint)
-                    .font(egui::FontId::proportional(15.0))
+                    .font(egui::FontId::proportional(theme::BODY))
                     .frame(egui::Frame::NONE)
                     .margin(Margin::symmetric(0, 5))
                     .align(egui::Align2::LEFT_CENTER),
@@ -1267,9 +1267,10 @@ impl AnythingApp {
     fn status_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let t = self.t();
         let p = Palette::of_ui(ui);
-        ui.add_space(3.0);
+        // One row, centred: the count, the time, anything the window has to say, and the drives.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            ui.set_height(theme::CHIP_HEIGHT);
             let total = self.shown.total_entries();
             let count = group_digits(self.hits.len());
             let text = if self.query.trim().is_empty() {
@@ -1278,18 +1279,18 @@ impl AnythingApp {
                 let total_text = group_digits(total);
                 i18n::fill(i18n::plural(t.of_objects, total), &[("count", &count), ("total", &total_text)])
             };
-            ui.label(RichText::new(text).size(13.0).color(p.ink));
+            theme::line(ui, RichText::new(text).size(13.0).color(p.ink));
             if self.searching {
                 ui.spinner();
             } else if !self.hits.is_empty() || !self.query.is_empty() {
                 let ms = format!("{:.0} ms", self.search_time.as_secs_f64() * 1000.0);
-                ui.label(RichText::new(ms).monospace().size(theme::SMALL).color(p.ink3));
+                theme::line(ui, RichText::new(ms).monospace().size(theme::SMALL).color(p.ink3));
             }
             if let Some((msg, at)) = &self.status
                 && at.elapsed() < STATUS_DURATION
             {
                 theme::divider(ui);
-                ui.label(RichText::new(msg).size(theme::SMALL).color(p.warn));
+                theme::line(ui, RichText::new(msg).size(theme::SMALL).color(p.warn));
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1299,8 +1300,8 @@ impl AnythingApp {
                 }
                 if cfg!(windows) && !self.indexer.fast_indexing() {
                     let button = egui::Button::new(RichText::new(t.fast_indexing).size(theme::SMALL))
-                        .corner_radius(CornerRadius::same(9))
-                        .min_size(Vec2::new(0.0, 22.0));
+                        .corner_radius(CornerRadius::same(theme::CHIP_HEIGHT as u8 / 2))
+                        .min_size(Vec2::new(0.0, theme::CHIP_HEIGHT));
                     if ui
                         .add_enabled(self.helper_start.is_none(), button)
                         .on_hover_text(t.fast_indexing_tip)
@@ -1312,7 +1313,6 @@ impl AnythingApp {
                 }
             });
         });
-        ui.add_space(3.0);
     }
 
     fn results_table(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1416,7 +1416,7 @@ impl AnythingApp {
                     });
                     row.col(|ui| {
                         ui.add(
-                            egui::Label::new(RichText::new(v.parent_path(hit.idx)).size(12.5).color(p.ink2))
+                            egui::Label::new(RichText::new(v.parent_path(hit.idx)).size(theme::SMALL).color(p.ink2))
                                 .truncate()
                                 .selectable(false),
                         );
@@ -1424,7 +1424,7 @@ impl AnythingApp {
                     row.col(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add(
-                                egui::Label::new(RichText::new(format_size(e.size)).monospace().size(12.5).color(p.ink2))
+                                egui::Label::new(RichText::new(format_size(e.size)).monospace().size(theme::SMALL).color(p.ink2))
                                     .selectable(false),
                             );
                         });
@@ -1432,7 +1432,7 @@ impl AnythingApp {
                     row.col(|ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format_filetime(e.mtime, tz_offset)).monospace().size(12.5).color(p.ink2),
+                                RichText::new(format_filetime(e.mtime, tz_offset)).monospace().size(theme::SMALL).color(p.ink2),
                             )
                             .selectable(false),
                         );
@@ -1550,7 +1550,7 @@ fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.spacing_mut().item_spacing.x = 8.0;
             let (icon, _) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
             theme::paint_icon(ui.painter(), icon, e.is_dir(), 18.0, &p);
-            ui.add(egui::Label::new(RichText::new(&name).size(16.0).color(p.ink)).truncate().selectable(false));
+            ui.add(egui::Label::new(RichText::new(&name).size(theme::HEADING).color(p.ink)).truncate().selectable(false));
         });
         ui.add(egui::Label::new(RichText::new(&path).size(theme::SMALL).color(p.ink2)).truncate().selectable(false))
             .on_hover_text(&path);
@@ -1570,9 +1570,26 @@ fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ),
                 ],
             ))
-            .size(12.0)
+            .size(theme::SMALL)
             .color(p.ink3),
         );
+        // What the file says about itself: how its text was decoded, and, for an executable, the
+        // two versions the shell shows on its Details tab.
+        let mut facts: Vec<String> = Vec::new();
+        if let Some(encoding) = self.preview.as_ref().and_then(|p| p.encoding()) {
+            facts.push(i18n::fill(t.encoding, &[("encoding", encoding.name())]));
+        }
+        if let Some(v) = self.preview.as_ref().and_then(|p| p.version()) {
+            if !v.file.is_empty() {
+                facts.push(format!("{} {}", t.file_version, v.file));
+            }
+            if !v.product.is_empty() {
+                facts.push(format!("{} {}", t.product_version, v.product));
+            }
+        }
+        if !facts.is_empty() {
+            ui.label(RichText::new(facts.join(" · ")).size(theme::SMALL).color(p.ink2));
+        }
         ui.add_space(6.0);
 
         let mut action = None;
@@ -2022,12 +2039,12 @@ fn show_content(ui: &mut egui::Ui, content: &mut Content, t: &Strings) {
         image.texture = Some(ui.ctx().load_texture("preview-image", pixels, egui::TextureOptions::LINEAR));
     }
     match &*content {
-        Content::Text { text, truncated } => {
+        Content::Text { shown, truncated, .. } => {
             if *truncated {
                 ui.weak(t.showing_beginning);
             }
             egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-                let mut view: &str = text;
+                let mut view: &str = shown;
                 ui.add(
                     egui::TextEdit::multiline(&mut view)
                         .id(egui::Id::unique(PREVIEW_TEXT_ID))
@@ -2129,10 +2146,9 @@ fn drive_chip(ui: &mut egui::Ui, s: &crate::indexer::VolumeStatus, t: &Strings) 
         }
         Phase::Failed(err) => (letter, p.bad, i18n::fill(t.index_failed, &[("error", err)])),
     };
+    // The dot says what the drive is doing; a spinner beside it only made the row taller than the
+    // text it sits next to.
     theme::chip(ui, &text, Some(dot)).on_hover_text(tip);
-    if matches!(s.phase, Phase::Indexing(_)) || s.refreshing {
-        ui.spinner();
-    }
 }
 
 fn ago(t: SystemTime, s: &Strings) -> String {
@@ -2205,10 +2221,13 @@ impl eframe::App for AnythingApp {
         // one thing that reads as content.
         let bar = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 10, right: 10, top: 4, bottom: 2 });
         let strip = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(12, 0));
+        // The footer keeps air above and below, so its pills are not clipped by the window's own
+        // rounded corner.
+        let footer = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 12, right: 12, top: 6, bottom: 6 });
         let list = egui::Frame::new().fill(p.surface).inner_margin(Margin { left: 10, right: 10, top: 0, bottom: 0 });
         egui::Panel::top("menu").frame(bar).show_separator_line(false).show(ui, |ui| self.menu_bar(ui, &ctx));
         egui::Panel::top("search").frame(strip).show_separator_line(false).show(ui, |ui| self.search_bar(ui));
-        egui::Panel::bottom("status").frame(strip).show_separator_line(false).show(ui, |ui| self.status_bar(ui, &ctx));
+        egui::Panel::bottom("status").frame(footer).show_separator_line(false).show(ui, |ui| self.status_bar(ui, &ctx));
         if self.show_preview {
             egui::Panel::right("preview")
                 .resizable(true)
