@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-15
+
 ### Added
 
 - Anything: a Windows desktop app (egui) modelled on Everything, with one search box over
@@ -543,3 +545,6 @@ All notable changes to this project are documented here. The format follows
   connected: it could feed in a made-up index (fake names offered for open, edit and delete, and
   saved to the cache) and lock the real helper out. Anything now checks that the connected
   process is the helper it started, disconnects anyone else and keeps waiting for the helper.
+
+[Unreleased]: https://github.com/PierrunoYT/Anything/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/PierrunoYT/Anything/releases/tag/v0.1.0
