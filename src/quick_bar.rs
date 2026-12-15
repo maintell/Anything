@@ -8,8 +8,10 @@
 use crate::actions;
 use crate::hotkey::{self, BarRequest, BarSignals};
 use crate::i18n::{self, Lang, Strings};
-use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, Index, VolumeIndex};
-use crate::search::{Hit, SearchOptions, Searcher, Sort};
+use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM};
+use crate::index::SortKey;
+use crate::search::{SearchOptions, Sort};
+use crate::tantivy_engine::{Pager, Row, Volumes};
 use crate::theme::{self, Palette};
 use crate::util::{group_digits, win32_alias};
 use crossbeam_channel::Sender;
@@ -26,9 +28,10 @@ const ROW_HEIGHT: f32 = 44.0;
 const FOOTER_HEIGHT: f32 = 26.0;
 /// How many results the bar shows.
 const MAX_ROWS: usize = 8;
-/// How many hits are ranked. Beyond this a query matches so much that ranking all of it would take
-/// longer than the next keystroke does to arrive, and it would not narrow things down anyway.
-const RANK_LIMIT: usize = 500_000;
+/// How many matches are ranked, in name order. Ranking every match of a broad query would take
+/// longer than the next keystroke does to arrive, and the name order these come in is the one the
+/// ranking itself agrees with most of the time.
+const RANK_LIMIT: usize = 2000;
 
 pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("quick-search-bar")
@@ -102,47 +105,41 @@ fn is_launchable(lower_name: &str) -> bool {
     lower_name.ends_with(".lnk") || lower_name.ends_with(".exe")
 }
 
-fn depth(v: &VolumeIndex, mut idx: u32) -> u32 {
-    let mut depth = 0;
-    while idx != 0 && depth < 64 {
-        idx = v.entry(idx).parent;
-        depth += 1;
-    }
-    depth
+/// How many folders deep a path is: one for C:\file.txt, two for C:\a\file.txt.
+fn depth(row: &Row) -> u32 {
+    row.record.path.matches(['\\', '/']).count() as u32
 }
 
 /// Name tier, not launchable, hidden, name length, depth. Lower is better.
 type Score = (u8, bool, bool, usize, u32);
 
-/// Picks the hits to show, best first: how well the name matches, then programs and shortcuts,
-/// then visible items, shorter names and shallower paths. Equal hits keep the search's order.
-pub fn rank(index: &Index, hits: &[Hit], query: &str, limit: usize) -> Vec<Hit> {
+/// Picks the rows to show, best first: how well the name matches, then programs and shortcuts,
+/// then visible items, shorter names and shallower paths. Equal rows keep the search's order.
+pub fn rank(rows: &[Row], query: &str, limit: usize) -> Vec<Row> {
     let needle = plain_term(query);
-    let mut best: Vec<(Score, Hit)> = Vec::with_capacity(limit + 1);
-    for &hit in hits.iter().take(RANK_LIMIT) {
-        let v = index.volume(hit.vol);
-        let name = v.lower_name(hit.idx);
-        let attrs = v.entry(hit.idx).attrs;
-        let launchable = is_launchable(name);
+    let mut best: Vec<(Score, usize)> = Vec::with_capacity(limit + 1);
+    for (i, row) in rows.iter().take(RANK_LIMIT).enumerate() {
+        let name = row.record.name.to_lowercase();
+        let launchable = is_launchable(&name);
         // Typing a program's name means that program, more than a file called exactly that.
-        let tier = match name_tier(name, &needle) {
+        let tier = match name_tier(&name, &needle) {
             1 if launchable => 0,
             tier => tier,
         };
-        let cheap = (tier, !launchable, attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0, name.len());
-        // The depth takes a walk up the parents, so it is only worked out for contenders.
+        let cheap = (tier, !launchable, row.record.attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0, name.len());
+        // The depth costs a scan of the path, so it is only worked out for contenders.
         if best.len() == limit && best.last().is_some_and(|(s, _)| cheap > (s.0, s.1, s.2, s.3)) {
             continue;
         }
-        let score = (cheap.0, cheap.1, cheap.2, cheap.3, depth(v, hit.idx));
+        let score = (cheap.0, cheap.1, cheap.2, cheap.3, depth(row));
         if best.len() == limit && best.last().is_some_and(|(s, _)| score >= *s) {
             continue;
         }
         let at = best.partition_point(|(s, _)| *s <= score);
-        best.insert(at, (score, hit));
+        best.insert(at, (score, i));
         best.truncate(limit);
     }
-    best.into_iter().map(|(_, hit)| hit).collect()
+    best.into_iter().map(|(_, i)| rows[i].clone()).collect()
 }
 
 // ─── The bar ────────────────────────────────────────────────────────────────
@@ -166,15 +163,14 @@ enum Command {
 
 pub struct QuickBar {
     ctx: egui::Context,
-    index: Index,
+    /// The disks' indexes, shared with the main window (`tantivy_engine::Volumes`).
+    volumes: Arc<Volumes>,
     query: String,
-    searcher: Searcher,
+    pager: Pager,
     latest_generation: u64,
     needs_search: bool,
     searching: bool,
-    /// Snapshot the rows refer to.
-    shown: Index,
-    rows: Vec<Hit>,
+    rows: Vec<Row>,
     total: usize,
     selected: usize,
     error: Option<String>,
@@ -210,16 +206,13 @@ impl QuickBar {
         let repaint = ctx.clone();
         QuickBar {
             ctx,
-            index: Index::default(),
+            volumes: Arc::new(Volumes::default()),
             query: String::new(),
-            searcher: Searcher::with_ranker(
-                move || repaint.request_repaint_of(viewport_id()),
-                Box::new(|index, hits, text| rank(index, hits, text, MAX_ROWS)),
-            ),
+            // The bar ranks a page of candidates before showing its few rows.
+            pager: Pager::with_page_rows(move || repaint.request_repaint_of(viewport_id()), RANK_LIMIT),
             latest_generation: 0,
             needs_search: false,
             searching: false,
-            shown: Index::default(),
             rows: Vec::new(),
             total: 0,
             selected: 0,
@@ -252,9 +245,10 @@ impl QuickBar {
         self.lang.strings()
     }
 
-    /// A newer index snapshot. While the bar is closed it is only remembered for the next search.
-    pub fn set_index(&mut self, index: Index) {
-        self.index = index;
+    /// The indexes to search. While the bar is closed they are only remembered for the next
+    /// search; when it is open, what is typed is searched again.
+    pub fn set_volumes(&mut self, volumes: Arc<Volumes>) {
+        self.volumes = volumes;
         if self.is_open && !self.query.trim().is_empty() {
             self.needs_search = true;
             self.ctx.request_repaint_of(viewport_id());
@@ -267,7 +261,6 @@ impl QuickBar {
         self.selected = 0;
         self.error = None;
         self.searching = false;
-        self.shown = Index::default();
         // Results of a search still running are dropped when they arrive.
         self.latest_generation = 0;
     }
@@ -289,24 +282,22 @@ impl QuickBar {
     }
 
     fn poll(&mut self) {
-        while let Ok(res) = self.searcher.results.try_recv() {
+        while let Ok(res) = self.pager.results.try_recv() {
             if res.generation != self.latest_generation {
                 continue;
             }
             self.searching = false;
             self.error = res.error;
             if self.error.is_none() {
-                self.rows = res.top;
-                self.total = res.hits.len();
+                self.rows = rank(&res.page.rows, &self.query, MAX_ROWS);
+                self.total = res.page.total;
                 self.selected = 0;
-                self.shown = res.index;
             } else {
                 // The rows belong to an older query; Enter must not open one of them while the
                 // footer reports an error for what is typed now.
                 self.rows.clear();
                 self.total = 0;
                 self.selected = 0;
-                self.shown = Index::default();
             }
         }
         if std::mem::take(&mut self.needs_search) {
@@ -314,15 +305,19 @@ impl QuickBar {
                 self.clear_results();
             } else {
                 self.searching = true;
-                self.latest_generation =
-                    self.searcher.submit(self.index.clone(), &self.query, SearchOptions::default(), Sort::default());
+                self.latest_generation = self.pager.search(
+                    Arc::clone(&self.volumes),
+                    &self.query,
+                    SearchOptions::default(),
+                    Sort { key: SortKey::Name, descending: false },
+                );
             }
         }
     }
 
     fn activate(&mut self, action: Activate, ctx: &egui::Context) {
-        let Some(&hit) = self.rows.get(self.selected) else { return };
-        let full = self.shown.volume(hit.vol).full_path(hit.idx);
+        let Some(row) = self.rows.get(self.selected) else { return };
+        let full = row.record.path.clone();
         let result = match action {
             Activate::CopyPath => {
                 ctx.copy_text(full);
@@ -409,7 +404,7 @@ impl QuickBar {
         }
     }
 
-    fn row(&mut self, ui: &mut egui::Ui, i: usize, hit: Hit) -> bool {
+    fn row(&mut self, ui: &mut egui::Ui, i: usize, hit: Row) -> bool {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
         // Only a moving pointer selects: the bar may open with the pointer resting over a row.
         if resp.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
@@ -427,22 +422,21 @@ impl QuickBar {
             painter.rect_filled(bar, CornerRadius::same(1), pal.accent);
         }
         let (strong, weak) = if selected { (pal.ink, pal.ink2) } else { (pal.ink, pal.ink3) };
-        let v = self.shown.volume(hit.vol);
-        let is_dir = v.entry(hit.idx).is_dir();
+        let is_dir = hit.record.is_dir;
         let left = rect.left() + 18.0;
         theme::paint_icon(&painter, egui::Rect::from_center_size(egui::pos2(left, rect.center().y), Vec2::splat(18.0)), is_dir, 18.0, &pal);
         let text_left = left + 18.0;
         painter.text(
             egui::pos2(text_left, rect.top() + 16.0),
             Align2::LEFT_CENTER,
-            v.name(hit.idx),
+            &hit.record.name,
             FontId::proportional(15.0),
             strong,
         );
         painter.text(
             egui::pos2(text_left, rect.top() + 33.0),
             Align2::LEFT_CENTER,
-            v.parent_path(hit.idx),
+            hit.record.parent(),
             FontId::proportional(11.5),
             weak,
         );
@@ -566,7 +560,7 @@ impl QuickBar {
             i18n::fill(i18n::plural(t.bar_footer, self.total), &[("count", &count)])
         } else if self.searching {
             t.searching.to_string()
-        } else if self.index.volumes.is_empty() {
+        } else if self.volumes.is_empty() {
             t.indexing_drives.to_string()
         } else {
             t.no_results.to_string()
@@ -595,7 +589,8 @@ pub fn register(ctx: &egui::Context, bar: &Arc<Mutex<QuickBar>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::{ATTR_DIRECTORY, Source, VolumeBuilder};
+    use crate::index::ATTR_DIRECTORY;
+    use crate::tantivy_engine::FileRecord;
     use std::time::Duration;
 
     #[test]
@@ -639,24 +634,25 @@ mod tests {
         assert_eq!(plain_term("  "), "");
     }
 
-    fn index(names: &[(&str, u32)]) -> (Index, Vec<Hit>) {
-        let mut b = VolumeBuilder::new('C');
-        let deep = b.push("deep", 0, ATTR_DIRECTORY, 0, 0);
-        let mut ids = Vec::new();
-        for &(name, attrs) in names {
-            // A name starting with `~` goes one folder deeper, under the name after it.
-            let (name, parent) = name.strip_prefix('~').map_or((name, 0), |n| (n, deep));
-            ids.push(b.push(name, parent, attrs, 0, 0));
-        }
-        let v = b.finish(Source::Walk, Duration::ZERO);
-        let index = Index::default().with_volume(Arc::new(v));
-        let hits = ids.into_iter().map(|idx| Hit { vol: 0, idx }).collect();
-        (index, hits)
+    /// Rows on `C:`, in the order a search would produce them.
+    fn rows(names: &[(&str, u32)]) -> Vec<Row> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, attrs))| {
+                // A name starting with `~` sits one folder deeper.
+                let (name, folder) = name.strip_prefix('~').map_or((name, ""), |n| (n, "deep\\"));
+                Row {
+                    volume: 'C',
+                    record: FileRecord::new(format!("C:\\{folder}{name}"), i as u64, 0, attrs & ATTR_DIRECTORY != 0)
+                        .with_attrs(attrs),
+                }
+            })
+            .collect()
     }
 
     fn ranked(names: &[(&str, u32)], query: &str, limit: usize) -> Vec<String> {
-        let (index, hits) = index(names);
-        rank(&index, &hits, query, limit).iter().map(|h| index.volume(h.vol).name(h.idx).to_string()).collect()
+        rank(&rows(names), query, limit).iter().map(|row| row.record.name.clone()).collect()
     }
 
     #[test]
@@ -699,14 +695,12 @@ mod tests {
 
     /// An open bar showing the rows of an earlier query "code".
     fn bar_showing_rows() -> QuickBar {
-        let (index, hits) = index(&[("code.exe", 0), ("code.txt", 0)]);
         let (to_main, _) = crossbeam_channel::unbounded();
         let (errors, _) = std::sync::mpsc::channel();
         let mut bar = QuickBar::new(egui::Context::default(), Arc::default(), to_main, errors, Lang::En);
-        bar.index = index.clone();
-        bar.shown = index;
-        bar.total = hits.len();
-        bar.rows = hits;
+        let shown = rows(&[("code.exe", 0), ("code.txt", 0)]);
+        bar.total = shown.len();
+        bar.rows = shown;
         bar.query = "code".into();
         bar.is_open = true;
         bar

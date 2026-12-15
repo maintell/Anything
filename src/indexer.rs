@@ -1,11 +1,14 @@
 //! Discovers drives and keeps one [`VolumeIndex`] per drive up to date in the background:
 //! load the on-disk cache first (instant), then rebuild via the MFT (admin) or a folder walk.
 
-use crate::index::{Source, VolumeIndex, cache_path};
+use crate::index::{Source, VolumeIndex};
 use crate::mft_helper::MftHelper;
+use crate::tantivy_engine::{FileRecord, SearchEngine, volume_dir};
 use crate::{mft, walk};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -54,7 +57,8 @@ pub struct VolumeStatus {
 }
 
 pub enum IndexEvent {
-    Ready(Arc<VolumeIndex>),
+    /// A drive's index is ready to be searched: the engine holds its documents.
+    Ready { letter: char, engine: Arc<SearchEngine> },
 }
 
 pub struct Indexer {
@@ -67,21 +71,29 @@ pub struct Indexer {
     pub elevated: bool,
     /// The elevated NTFS helper, when the user started it (FC-18).
     helper: Option<Arc<MftHelper>>,
+    /// Where the indexes are written: <root>/<drive>/, see [crate::tantivy_engine::location].
+    root: PathBuf,
     notify: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Indexer {
-    pub fn new(notify: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn new(notify: impl Fn() + Send + Sync + 'static, root: PathBuf) -> Self {
         let (tx, rx) = unbounded();
         Indexer {
             status: Arc::new(Mutex::new(BTreeMap::new())),
             events: rx,
             tx,
             cancels: BTreeMap::new(),
+            root,
             elevated: is_elevated(),
             helper: None,
             notify: Arc::new(notify),
         }
+    }
+
+    /// Writes the indexes under another root from the next job on: `X:\.anything` for a drive.
+    pub fn set_root(&mut self, root: PathBuf) {
+        self.root = root;
     }
 
     /// Uses `helper` to read NTFS drives from the next job on.
@@ -138,6 +150,7 @@ impl Indexer {
                 notify: Arc::clone(&self.notify),
                 progress: st.progress,
                 total: st.total,
+                root: self.root.clone(),
                 max_age,
                 force,
                 has_index: previous.is_some_and(|p| matches!(p.phase, Phase::Ready)),
@@ -173,6 +186,8 @@ struct Job {
     notify: Arc<dyn Fn() + Send + Sync>,
     progress: Arc<AtomicUsize>,
     total: Arc<AtomicUsize>,
+    /// Where the index of this drive is written.
+    root: PathBuf,
     max_age: Duration,
     force: bool,
     /// The UI already holds an index for this drive (from an earlier pass).
@@ -190,12 +205,13 @@ impl Job {
         (self.notify)();
     }
 
-    fn publish(&self, v: VolumeIndex) {
+    fn publish(&self, v: VolumeIndex, engine: Arc<SearchEngine>) {
         let (entries, source, built_at, build_time) = (v.len(), v.source, v.built_at, v.build_time);
         if self.cancel.load(Ordering::Relaxed) {
             return;
         }
-        let _ = self.tx.send(IndexEvent::Ready(Arc::new(v)));
+        let letter = self.drive.letter;
+        let _ = self.tx.send(IndexEvent::Ready { letter, engine });
         self.update(|s| {
             s.phase = Phase::Ready;
             s.entries = entries;
@@ -205,19 +221,26 @@ impl Job {
         });
     }
 
+    /// Writes the documents of `v` into the index at `dir`, in one build: the writer is opened,
+    /// fed every record from the finished scan and dropped, so nothing of it stays in memory.
+    fn write(&self, v: &VolumeIndex, dir: &std::path::Path, superseded: &dyn Fn() -> bool) -> anyhow::Result<()> {
+        anyhow::ensure!(!superseded(), "cancelled");
+        let engine = SearchEngine::open(dir)?;
+        let records = v.by_name.iter().map(|&idx| {
+            let entry = v.entry(idx);
+            FileRecord::new(v.full_path(idx), entry.size, entry.mtime, entry.is_dir()).with_attrs(entry.attrs)
+        });
+        engine.bulk_fill(records)?;
+        Ok(())
+    }
+
     fn run(self) {
         let letter = self.drive.letter;
-        let mut have_index = self.has_index;
-        let mut fresh = false;
-
-        if !self.has_index
-            && let Ok(cached) = VolumeIndex::load(&cache_path(letter), letter) {
-                let age = cached.built_at.elapsed().unwrap_or(Duration::MAX);
-                fresh = age < self.max_age;
-                self.publish(cached);
-                have_index = true;
-            }
-        if fresh && !self.force {
+        let dir = volume_dir(&self.root, letter);
+        let have_index = self.has_index;
+        // An index written within `max_age` is not rebuilt: the times of the files in the index
+        // directory say when it was written, so nothing has to be stored to remember it.
+        if have_index && !self.force && built_within(&dir, self.max_age) {
             return;
         }
 
@@ -263,10 +286,15 @@ impl Job {
 
         match result {
             Ok(v) => {
-                // A cancelled (superseded) job must not replace the newer job's cache.
+                // A cancelled (superseded) job must not replace the newer job's documents.
                 let superseded = || self.cancel.load(Ordering::Relaxed);
-                let cache_error = v.save_unless(&cache_path(letter), &superseded).err().map(|e| e.to_string());
-                self.publish(v);
+                let cache_error = self.write(&v, &dir, &superseded).err().map(|e| e.to_string());
+                if !superseded() {
+                    match SearchEngine::open(&dir) {
+                        Ok(engine) => self.publish(v, Arc::new(engine)),
+                        Err(e) => self.update(|s| s.cache_error = Some(e.to_string())),
+                    }
+                }
                 self.update(|s| {
                     s.refreshing = false;
                     s.skipped = skipped.load(Ordering::Relaxed);
@@ -282,6 +310,18 @@ impl Job {
             }),
         }
     }
+}
+
+/// Whether the index in `dir` was written within `age`: the newest file in it says when the last
+/// build finished, so no separate stamp has to be kept up to date.
+fn built_within(dir: &std::path::Path, age: Duration) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else { return false };
+    let mut newest: Option<SystemTime> = None;
+    for entry in entries.flatten() {
+        let Ok(time) = entry.metadata().and_then(|meta| meta.modified()) else { continue };
+        newest = Some(newest.map_or(time, |seen| seen.max(time)));
+    }
+    newest.is_some_and(|time| time.elapsed().unwrap_or(Duration::MAX) < age)
 }
 
 // ─── Windows queries ────────────────────────────────────────────────────────
@@ -379,7 +419,7 @@ mod tests {
     /// thread reads it every frame and used to panic too.
     #[test]
     fn a_poisoned_status_map_is_still_readable() {
-        let mut indexer = Indexer::new(|| {});
+        let mut indexer = Indexer::new(|| {}, std::env::temp_dir());
         let status = Arc::clone(&indexer.status);
         let _ = std::thread::spawn(move || {
             let _guard = status.lock().unwrap();

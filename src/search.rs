@@ -15,6 +15,12 @@
 //! - `regex:^a.*z$`    regular expression on the name
 //! - `path:foo`        force a term to match the full path
 
+// The in-memory engine in this file is no longer what the app searches: `tantivy_engine::Volumes` is.
+// It stays as the reference the Tantivy engine is checked against (`tantivy_engine::tests` runs
+// every query through both), so what only those tests reach is not dead code and is not gated out:
+// the app never calls it, and the lints would otherwise report it on every build.
+#![allow(dead_code)]
+
 use crate::index::{Index, SortKey, VolumeIndex, thread_count};
 use crate::util::{
     SEP, TICKS_PER_SEC, add_days, local_midnight, local_midnight_today, local_today, native_separators, now_filetime, parse_date,

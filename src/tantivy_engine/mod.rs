@@ -14,24 +14,54 @@
 //!
 //! See `docs/tantivy-migration.md` for why the index looks like this.
 
-// The UI still reads the in-memory index: this module is step 1 of the migration and is used by
-// its tests and benchmark only until `indexer` and `app` are pointed at it.
-#![allow(dead_code, unused_imports)]
+// The app searches through this module and nothing else: `indexer` writes each drive's index here,
+// and `app`/`quick_bar` read pages of it through `volumes` and `paging`. The in-memory engine in
+// `crate::index`/`crate::search` stays only as the reference the tests compare against.
 
 #[cfg(test)]
 mod bench;
 mod engine;
 pub mod location;
+mod paging;
 mod query;
 mod schema;
 #[cfg(test)]
 mod tests;
 mod tokenizer;
+mod volumes;
+#[cfg(test)]
 mod writer;
 
-pub use engine::{BUILD_MEMORY_PER_THREAD, BuildConfig, Page, SearchEngine, WRITER_MEMORY_BUDGET};
-pub use location::{clear, drive_in_use, migrate, recommended_drive, resolve, root_for, volume_dir};
+// What the app, the indexer and the quick bar use.
+pub use engine::SearchEngine;
+pub use location::volume_dir;
+pub use paging::{PAGE_ROWS, Pager};
+pub use schema::FileRecord;
+pub use volumes::{Row, Volumes};
+
+// What only the tests and the benchmark reach: the incremental writer and the knobs it turns are
+// not wired into the app yet, so they are compiled out of it. The tests reach them by these names.
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use engine::{BUILD_MEMORY_PER_THREAD, BuildConfig, Page, WRITER_MEMORY_BUDGET};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use location::{clear, drive_in_use, migrate, recommended_drive, resolve, root_for};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use paging::Response as PageResponse;
+#[cfg(test)]
+#[allow(unused_imports)]
 pub use query::translate;
-pub use schema::{FileRecord, Fields, SCHEMA_VERSION, build_schema};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use schema::{Fields, SCHEMA_VERSION, build_schema};
+#[cfg(test)]
+#[allow(unused_imports)]
 pub use tokenizer::{MIN_GRAM, NAME_TOKENIZER};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use volumes::Page as VolumePage;
+#[cfg(test)]
+#[allow(unused_imports)]
 pub use writer::{BatchConfig, BatchWriter, Change};

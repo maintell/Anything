@@ -8,7 +8,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- The index compresses its document store with LZ4 (Tantivy's `lz4-compression` feature, on by
+- **The app searches the Tantivy index.** `indexer` writes a drive's documents straight into
+  `X:\.anything\<drive>` — one build, one writer, gone before the job returns — and reports the
+  engine instead of an in-memory volume. The window keeps those engines memory-mapped and asks for
+  one page of 200 rows at a time, so the result list is virtual: a query that matches 16 million
+  files costs one page, not one row per file. The heap no longer holds the index or the result set;
+  what remains is the page on screen, the preview, and the writer's buffer while a drive is being
+  indexed. `SCHEMA_VERSION` is 4, so the first start rebuilds what an earlier build wrote.
+- The snapshot cache in `%LOCALAPPDATA%\Anything\index` is gone: an index is opened from disk, so a
+  start has nothing to load, and how old it is comes from the index's own file times. Settings →
+  *Delete the indexes* still clears that old directory on machines that have one.
+- `attrs` is a new field: hidden and system entries are still drawn dimmed, which the record needs
+  and the index did not carry.
+- The in-memory engine is kept as the reference the Tantivy engine is checked against — every query
+  runs through both in the tests — but the app no longer calls it.- The index compresses its document store with LZ4 (Tantivy's `lz4-compression` feature, on by
   default once enabled), and stores only the path: the name is the last component of it, and `path`
   is no longer indexed (a term dictionary of one unique long string per file cost ~30 MiB per
   million files, for queries the lowercase path already answers). On a million files the index goes

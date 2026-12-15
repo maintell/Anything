@@ -20,7 +20,9 @@ use tantivy::schema::{
 /// 2: the document store is compressed (LZ4), decided when the index is created.
 /// 3: `path` is stored only and `name` indexed only; the name and the extension are derived from
 ///    the path, and an upsert keys on `path_lower`.
-pub const SCHEMA_VERSION: u32 = 3;
+/// 4: `attrs` carries the Windows file attributes, so a hidden or system entry can be shown dimmed
+///    the way the results table does.
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// The handles of the schema's fields.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +47,9 @@ pub struct Fields {
     pub modified: Field,
     /// 1 for a folder, 0 for a file.
     pub is_dir: Field,
+    /// Windows file attributes (`FILE_ATTRIBUTE_*`), for the hidden and system entries the table
+    /// shows dimmed. Stored only: nothing sorts or filters on it yet.
+    pub attrs: Field,
 }
 
 impl Fields {
@@ -61,6 +66,7 @@ impl Fields {
             size: field("size")?,
             modified: field("modified")?,
             is_dir: field("is_dir")?,
+            attrs: field("attrs")?,
         })
     }
 }
@@ -93,7 +99,8 @@ pub fn build_schema() -> (Schema, Fields) {
     let size = b.add_u64_field("size", FAST | STORED);
     let modified = b.add_i64_field("modified", FAST | STORED);
     let is_dir = b.add_u64_field("is_dir", FAST | INDEXED | STORED);
-    let fields = Fields { path, path_lower, name, name_lower, name_raw, ext, size, modified, is_dir };
+    let attrs = b.add_u64_field("attrs", STORED);
+    let fields = Fields { path, path_lower, name, name_lower, name_raw, ext, size, modified, is_dir, attrs };
     (b.build(), fields)
 }
 
@@ -109,6 +116,8 @@ pub struct FileRecord {
     pub modified: i64,
     /// Whether the record is a folder whose `size` already covers everything below it.
     pub is_dir: bool,
+    /// Windows file attributes, 0 when unknown (`FILE_ATTRIBUTE_DIRECTORY` and friends).
+    pub attrs: u32,
 }
 
 impl FileRecord {
@@ -116,13 +125,31 @@ impl FileRecord {
     pub fn new(path: impl Into<String>, size: u64, modified: i64, is_dir: bool) -> FileRecord {
         let path = path.into();
         let name = path.rsplit(['\\', '/']).next().unwrap_or_default().to_string();
-        FileRecord::from_parts(path, name, size, modified, is_dir)
+        FileRecord::from_parts(path, name, 0, size, modified, is_dir)
+    }
+
+    /// [`FileRecord::new`] with the file attributes the table dims hidden and system entries by.
+    pub fn with_attrs(mut self, attrs: u32) -> FileRecord {
+        self.attrs = attrs;
+        self
     }
 
     /// A record whose name is already known. The extension is always derived: it is not stored, so
     /// a document read back from the index has to take it from the name again.
-    fn from_parts(path: String, name: String, size: u64, modified: i64, is_dir: bool) -> FileRecord {
-        FileRecord { ext: extension(&name), name, path, size: size.min(i64::MAX as u64), modified, is_dir }
+    fn from_parts(path: String, name: String, attrs: u32, size: u64, modified: i64, is_dir: bool) -> FileRecord {
+        FileRecord { ext: extension(&name), name, path, size: size.min(i64::MAX as u64), modified, is_dir, attrs }
+    }
+
+    /// The folder this record is in, as it is written in [`FileRecord::path`] (`C:\a` for
+    /// `C:\a\b.txt`, `C:\` for `C:\b.txt`). Empty for a path with no separator at all.
+    pub fn parent(&self) -> &str {
+        match self.path.rfind(['\\', '/']) {
+            // The separator of a volume root (`C:\`, `/`) belongs to the folder it ends.
+            Some(0) => &self.path[..1],
+            Some(at) if self.path[..at].ends_with(':') => &self.path[..=at],
+            Some(at) => &self.path[..at],
+            None => "",
+        }
     }
 
     /// The document this record becomes: every field of [`Fields`].
@@ -137,6 +164,7 @@ impl FileRecord {
         doc.add_u64(f.size, self.size);
         doc.add_i64(f.modified, self.modified);
         doc.add_u64(f.is_dir, self.is_dir as u64);
+        doc.add_u64(f.attrs, self.attrs as u64);
         doc
     }
 
@@ -152,7 +180,8 @@ impl FileRecord {
             doc.get_first(f.size).and_then(|v| v.as_u64())?,
             doc.get_first(f.modified).and_then(|v| v.as_i64())?,
             doc.get_first(f.is_dir).and_then(|v| v.as_u64())? != 0,
-        ))
+        )
+        .with_attrs(doc.get_first(f.attrs).and_then(|v| v.as_u64()).unwrap_or(0) as u32))
     }
 }
 

@@ -1,6 +1,11 @@
 //! In-memory file index: one [`VolumeIndex`] per drive, stored as compact arrays so that
 //! millions of entries can be scanned per keystroke.
 
+// The snapshot cache and the precomputed sort orders in this file are no longer written or read:
+// `tantivy_engine` keeps the index on disk. They stay because the differential tests build an
+// in-memory volume and compare the two engines' answers.
+#![allow(dead_code)]
+
 use crate::util::{SEP, volume_name};
 use std::cmp::Ordering;
 use std::fs;

@@ -3,20 +3,21 @@
 use crate::actions;
 use crate::hotkey::{self, Background, BarSignals, DEFAULT_HOTKEY, Hotkey};
 use crate::i18n::{self, Lang, Strings};
-use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, Index, SortKey, Source, data_dir};
+use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, SortKey, Source, data_dir};
 use crate::indexer::{Drive, IndexEvent, Indexer, Phase, fixed_drives};
 use crate::mft_helper::MftHelper;
 use crate::preview::{Content, Preview, PreviewLoader, SaveError};
 use crate::quick_bar::{self, QuickBar};
-use crate::search::{Hit, SearchOptions, Searcher, Sort, find_row};
+use crate::search::{SearchOptions, Sort};
 use crate::tantivy_engine::location;
+use crate::tantivy_engine::{PAGE_ROWS, Pager, Row, Volumes};
 use crate::theme::{self, Palette};
 use crate::util::{format_filetime, format_size, fs_path, group_digits, local_offset, volume_name, win32_alias};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Key, Layout, Margin, Modifiers, RichText, Stroke, StrokeKind, Vec2,
 };
 use egui_extras::{Column, TableBuilder};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -45,9 +46,11 @@ const STATUS_DURATION: Duration = Duration::from_secs(6);
 const SEARCH_BOX_ID: &str = "search_box";
 const PREVIEW_TEXT_ID: &str = "preview_text";
 
+/// What to do once a save or a prompt has finished.
 enum Pending {
-    /// The item to select, by lower-case name and full path: rows move when the index updates.
-    Select { lower_name: String, path: String },
+    /// The item to select, by full path: rows move when the index updates, and a row is only known
+    /// once its page has been fetched.
+    Select { path: String },
     Close,
 }
 
@@ -186,30 +189,37 @@ enum RowAction {
 
 pub struct AnythingApp {
     indexer: Indexer,
-    searcher: Searcher,
+    pager: Pager,
     drives: Vec<Drive>,
-    /// Latest snapshot of all indexed volumes.
-    index: Index,
+    /// The disks' indexes, memory-mapped: the process holds a page of results, not the index.
+    volumes: Arc<Volumes>,
 
     query: String,
     options: SearchOptions,
     /// The user's own options while the default ones of a query from the bar stand in for them.
     options_before_bar: Option<SearchOptions>,
     sort: Sort,
-    /// The order `hits` are in, which `sort` gets ahead of while a search runs.
+    /// The order the results are in, which `sort` gets ahead of while a search runs.
     shown_sort: Sort,
     needs_search: bool,
     latest_generation: u64,
     searching: bool,
     search_error: Option<String>,
     search_time: Duration,
-    /// Snapshot the current `hits` refer to.
-    shown: Index,
-    hits: Arc<Vec<Hit>>,
+    /// How many entries the shown query matches.
+    total: usize,
+    /// The pages of the shown result, by page index (row `r` is on page `r / PAGE_ROWS`). Only the
+    /// pages on screen are ever fetched.
+    pages: BTreeMap<usize, Arc<Vec<Row>>>,
+    /// Pages asked for and not answered yet.
+    pages_asked: BTreeSet<usize>,
 
-    selected: Option<Hit>,
+    selected: Option<Row>,
     selected_row: Option<usize>,
-    selected_path: Option<(String, String)>,
+    /// Full path of the selected entry, which is what survives a new search.
+    selected_path: Option<String>,
+    /// A row to select once its page arrives.
+    select_when_loaded: Option<usize>,
     scroll_to_selected: bool,
     visible_rows: usize,
 
@@ -264,6 +274,8 @@ pub struct AnythingApp {
     show_settings: bool,
     /// Settings was shown on the last pass, so that closing it, however it happens, is noticed.
     settings_shown: bool,
+    /// Where the index moved to, sent by the worker that copied it so the window can reopen it.
+    move_done: (std::sync::mpsc::Sender<PathBuf>, std::sync::mpsc::Receiver<PathBuf>),
     show_help: bool,
     focus_search: bool,
     status: Option<(String, Instant)>,
@@ -304,14 +316,23 @@ impl AnythingApp {
         let sort = get(KEY_SORT).map(|s| decode_sort(&s)).unwrap_or_default();
 
         let ctx = cc.egui_ctx.clone();
-        let searcher = Searcher::new(move || ctx.request_repaint());
+        let pager = Pager::new(move || ctx.request_repaint());
         let ctx = cc.egui_ctx.clone();
-        let mut indexer = Indexer::new(move || ctx.request_repaint());
+        let mut indexer = Indexer::new(move || ctx.request_repaint(), location::resolve(index_drive));
         let ctx = cc.egui_ctx.clone();
         let preview_loader = PreviewLoader::new(move || ctx.request_repaint());
 
         let drives = fixed_drives();
         let included: Vec<Drive> = drives.iter().filter(|d| !excluded.contains(&d.letter)).cloned().collect();
+        // The indexes of an earlier run are opened memory-mapped before anything is indexed, so a
+        // start shows the last results at once and an index that is up to date is never rebuilt.
+        let mut opened = Volumes::at(location::resolve(index_drive));
+        for drive in &included {
+            if let Ok(engine) = opened.open(drive.letter) {
+                opened.insert(drive.letter, engine);
+            }
+        }
+        let volumes = Arc::new(opened);
         indexer.start(included, Duration::from_secs(max_age_minutes * 60), false);
 
         let quick_search = get(KEY_QUICK_SEARCH).is_none_or(|s| s == "1");
@@ -331,9 +352,9 @@ impl AnythingApp {
 
         let mut app = AnythingApp {
             indexer,
-            searcher,
+            pager,
             drives,
-            index: Index::default(),
+            volumes,
             query: String::new(),
             options,
             options_before_bar: None,
@@ -344,11 +365,13 @@ impl AnythingApp {
             searching: false,
             search_error: None,
             search_time: Duration::ZERO,
-            shown: Index::default(),
-            hits: Arc::new(Vec::new()),
+            total: 0,
+            pages: BTreeMap::new(),
+            pages_asked: BTreeSet::new(),
             selected: None,
             selected_row: None,
             selected_path: None,
+            select_when_loaded: None,
             scroll_to_selected: false,
             visible_rows: 20,
             show_preview,
@@ -382,6 +405,7 @@ impl AnythingApp {
             max_age_minutes,
             show_settings: false,
             settings_shown: false,
+            move_done: std::sync::mpsc::channel(),
             show_help: false,
             focus_search: true,
             status: None,
@@ -564,9 +588,9 @@ impl AnythingApp {
         }
     }
 
-    /// Tells the bar about a new snapshot of the index.
+    /// Tells the bar about the indexes it searches.
     fn publish_index(&self) {
-        self.quick_bar.lock().unwrap_or_else(|e| e.into_inner()).set_index(self.index.clone());
+        self.quick_bar.lock().unwrap_or_else(|e| e.into_inner()).set_volumes(Arc::clone(&self.volumes));
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
@@ -606,15 +630,39 @@ impl AnythingApp {
     // ── Background results ──
 
     fn poll(&mut self) {
-        while let Ok(IndexEvent::Ready(volume)) = self.indexer.events.try_recv() {
-            if !self.excluded.contains(&volume.letter) {
-                self.index = self.index.with_volume(volume);
-                self.needs_search = true;
-                self.publish_index();
+        while let Ok(event) = self.indexer.events.try_recv() {
+            match event {
+                IndexEvent::Ready { letter, engine } => {
+                    if self.excluded.contains(&letter) {
+                        continue;
+                    }
+                    // A new snapshot rather than a mutation: a search already running keeps the set
+                    // it started with, and the next one sees this drive.
+                    let mut volumes = (*self.volumes).clone();
+                    volumes.insert(letter, engine);
+                    self.volumes = Arc::new(volumes);
+                    self.needs_search = true;
+                    self.publish_index();
+                }
             }
         }
 
-        while let Ok(res) = self.searcher.results.try_recv() {
+        // The index moved to another volume: the worker that copied it hands back the root, and the
+        // indexes there are opened before the next search, so nothing is rebuilt.
+        while let Ok(root) = self.move_done.1.try_recv() {
+            self.indexer.set_root(root.clone());
+            let mut volumes = Volumes::at(root);
+            for drive in self.included_drives() {
+                if let Ok(engine) = volumes.open(drive.letter) {
+                    volumes.insert(drive.letter, engine);
+                }
+            }
+            self.volumes = Arc::new(volumes);
+            self.needs_search = true;
+            self.publish_index();
+        }
+
+        while let Ok(res) = self.pager.results.try_recv() {
             if res.generation != self.latest_generation {
                 continue;
             }
@@ -626,10 +674,26 @@ impl AnythingApp {
             }
             self.search_error = None;
             self.search_time = res.elapsed;
-            self.hits = res.hits;
-            self.shown = res.index;
             self.shown_sort = res.sort;
-            self.restore_selection(res.sort);
+            let page = res.offset / PAGE_ROWS;
+            // A page that came back empty for a result that has rows belongs to a query that is no
+            // longer the one being shown: asking again must be possible, so nothing is kept for it.
+            if res.page.rows.is_empty() && page > 0 && page * PAGE_ROWS < self.total {
+                self.pages_asked.remove(&page);
+                continue;
+            }
+            if page == 0 {
+                // A new query: its total replaces the old one, and its first page replaces every
+                // page that belonged to the query before.
+                self.total = res.page.total;
+                self.pages.clear();
+                self.pages_asked.clear();
+            }
+            self.pages_asked.remove(&page);
+            let rows = Arc::new(res.page.rows);
+            self.pages.insert(page, Arc::clone(&rows));
+            self.restore_selection();
+            self.select_pending_row();
         }
 
         if let Some(preview) = self.preview_loader.poll()
@@ -645,20 +709,47 @@ impl AnythingApp {
         if self.needs_search {
             self.needs_search = false;
             self.searching = true;
-            self.latest_generation = self.searcher.submit(self.index.clone(), &self.query, self.options, self.sort);
+            self.latest_generation = self.pager.search(Arc::clone(&self.volumes), &self.query, self.options, self.sort);
         }
     }
 
-    /// Finds the previously selected item in the new results (by name, then full path).
-    fn restore_selection(&mut self, sort: Sort) {
+    // ── Rows and pages ──
+
+    /// The row `row` of the shown result, when its page has arrived.
+    fn row_at(&self, row: usize) -> Option<&Row> {
+        self.pages.get(&(row / PAGE_ROWS))?.get(row % PAGE_ROWS)
+    }
+
+    /// Asks for the page holding `row`, unless it is here or on its way.
+    fn ask_page(&mut self, row: usize) {
+        let page = row / PAGE_ROWS;
+        if self.pages.contains_key(&page) || !self.pages_asked.insert(page) {
+            return;
+        }
+        self.pager.page(self.latest_generation, page * PAGE_ROWS);
+    }
+
+    /// The row whose path is `path`, if its page has been fetched.
+    fn row_of_path(&self, path: &str) -> Option<usize> {
+        for (page, rows) in &self.pages {
+            if let Some(at) = rows.iter().position(|row| row.record.path == path) {
+                return Some(page * PAGE_ROWS + at);
+            }
+        }
+        None
+    }
+
+    /// Finds the previously selected entry again, now that the results have changed. Only the pages
+    /// that have been fetched can be searched, so an entry that moved out of them is dropped: the
+    /// alternative is to fetch every page to find one row.
+    fn restore_selection(&mut self) {
         self.selected = None;
         self.selected_row = None;
-        let Some((lower_name, path)) = &self.selected_path else { return };
-        let found = find_row(&self.shown, &self.hits, sort, lower_name, path);
-        match found {
+        let Some(path) = self.selected_path.clone() else { return };
+        match self.row_of_path(&path) {
             Some(row) => {
                 self.selected_row = Some(row);
-                self.selected = Some(self.hits[row]);
+                self.selected = self.row_at(row).cloned();
             }
             None => {
                 self.selected_path = None;
@@ -671,6 +762,15 @@ impl AnythingApp {
         }
     }
 
+    /// Selects the row a request asked for, once its page has arrived.
+    fn select_pending_row(&mut self) {
+        let Some(row) = self.select_when_loaded else { return };
+        if self.pages.contains_key(&(row / PAGE_ROWS)) {
+            self.select_when_loaded = None;
+            self.select(row);
+        }
+    }
+
     fn submit_search(&mut self) {
         self.needs_search = true;
     }
@@ -678,36 +778,41 @@ impl AnythingApp {
     // ── Selection ──
 
     fn request_select(&mut self, row: usize) {
-        if row >= self.hits.len() {
+        if row >= self.total {
             return;
         }
-        let same = self.selected_row == Some(row);
-        if !same && self.saving.is_some() {
+        if self.selected_row == Some(row) {
+            return;
+        }
+        if self.saving.is_some() {
             self.set_status(self.t().still_saving);
             return;
         }
-        if !same && self.preview.as_ref().is_some_and(|p| p.dirty) {
-            let v = self.shown.volume(self.hits[row].vol);
-            let idx = self.hits[row].idx;
-            self.pending = Some(Pending::Select { lower_name: v.lower_name(idx).to_string(), path: v.full_path(idx) });
+        let Some(record) = self.row_at(row).map(|row| row.record.clone()) else {
+            // The row is further down than the fetched pages: ask for it and select it then.
+            self.ask_page(row);
+            self.select_when_loaded = Some(row);
+            return;
+        };
+        if self.preview.as_ref().is_some_and(|p| p.dirty) {
+            self.pending = Some(Pending::Select { path: record.path });
             return;
         }
         self.select(row);
     }
 
     fn select(&mut self, row: usize) {
-        let hit = self.hits[row];
-        let v = self.shown.volume(hit.vol);
-        self.selected = Some(hit);
+        let Some(entry) = self.row_at(row).cloned() else { return };
+        self.selected_path = Some(entry.record.path.clone());
         self.selected_row = Some(row);
-        self.selected_path = Some((v.lower_name(hit.idx).to_string(), v.full_path(hit.idx)));
+        self.selected = Some(entry);
         self.scroll_to_selected = true;
         self.load_preview();
     }
 
-    /// Selects the item a pending selection named, wherever the latest results put it.
-    fn select_pending(&mut self, lower_name: &str, path: &str) {
-        if let Some(row) = find_row(&self.shown, &self.hits, self.shown_sort, lower_name, path) {
+    /// Selects the item a pending selection named.
+    fn select_pending(&mut self, path: &str) {
+        if let Some(row) = self.row_of_path(path) {
             self.select(row);
         }
     }
@@ -716,15 +821,14 @@ impl AnythingApp {
         if !self.show_preview {
             return;
         }
-        let Some(hit) = self.selected else { return };
-        let v = self.shown.volume(hit.vol);
-        let path = fs_path(&v.full_path(hit.idx));
+        let Some(entry) = self.selected.as_ref() else { return };
+        let path = fs_path(&entry.record.path);
         if self.preview.as_ref().is_some_and(|p| p.path == path || p.dirty)
             || self.preview_request.as_ref() == Some(&path)
         {
             return;
         }
-        self.request_preview(path, v.entry(hit.idx).is_dir());
+        self.request_preview(path, entry.record.is_dir);
     }
 
     fn request_preview(&mut self, path: PathBuf, is_dir: bool) {
@@ -751,9 +855,9 @@ impl AnythingApp {
     }
 
     fn run_action(&mut self, action: RowAction, ctx: &egui::Context) {
-        let Some(hit) = self.selected else { return };
-        let v = self.shown.volume(hit.vol);
-        let full = v.full_path(hit.idx);
+        let Some(entry) = self.selected.clone() else { return };
+        let record = entry.record;
+        let full = record.path.clone();
         // File-system calls (preview, edit) use the verbatim path; the shell and external programs
         // only take plain paths, so items Win32 would resolve to another file are refused (FC-15).
         let path = fs_path(&full);
@@ -762,7 +866,7 @@ impl AnythingApp {
         } else {
             Ok(PathBuf::from(&full))
         };
-        let name = v.name(hit.idx).to_string();
+        let name = record.name.clone();
         let result = match action {
             // The shell can block for seconds (slow share, placeholder, handler load): worker thread.
             RowAction::Open => shell_path.and_then(|p| self.shell_in_background(ctx, move || actions::open(&p))),
@@ -973,9 +1077,9 @@ impl AnythingApp {
                 match then {
                     // Typed while saving: ask again rather than drop those edits.
                     Some(next) if dirty => self.pending = Some(next),
-                    Some(Pending::Select { lower_name, path }) => {
+                    Some(Pending::Select { path }) => {
                         self.preview = None;
-                        self.select_pending(&lower_name, &path);
+                        self.select_pending(&path);
                     }
                     Some(Pending::Close) => self.close_window(ctx),
                     None => {}
@@ -1097,7 +1201,7 @@ impl AnythingApp {
             self.focus_search = true;
         }
 
-        let len = self.hits.len();
+        let len = self.total;
         if len > 0 {
             if nav != 0 {
                 let target = match self.selected_row {
@@ -1286,18 +1390,18 @@ impl AnythingApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.set_height(theme::CHIP_HEIGHT);
-            let total = self.shown.total_entries();
-            let count = group_digits(self.hits.len());
+            let entries = self.volumes.total_entries();
+            let count = group_digits(self.total);
             let text = if self.query.trim().is_empty() {
-                i18n::fill(i18n::plural(t.objects, self.hits.len()), &[("count", &count)])
+                i18n::fill(i18n::plural(t.objects, self.total), &[("count", &count)])
             } else {
-                let total_text = group_digits(total);
-                i18n::fill(i18n::plural(t.of_objects, total), &[("count", &count), ("total", &total_text)])
+                let total_text = group_digits(entries);
+                i18n::fill(i18n::plural(t.of_objects, entries), &[("count", &count), ("total", &total_text)])
             };
             theme::line(ui, RichText::new(text).size(13.0).color(p.ink));
             if self.searching {
                 ui.spinner();
-            } else if !self.hits.is_empty() || !self.query.is_empty() {
+            } else if self.total > 0 || !self.query.is_empty() {
                 let ms = format!("{:.0} ms", self.search_time.as_secs_f64() * 1000.0);
                 theme::line(ui, RichText::new(ms).monospace().size(theme::SMALL).color(p.ink3));
             }
@@ -1333,7 +1437,7 @@ impl AnythingApp {
     fn results_table(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let t = self.t();
         let p = Palette::of_ui(ui);
-        if self.hits.is_empty() {
+        if self.total == 0 {
             self.empty_results(ui);
             return;
         }
@@ -1417,14 +1521,22 @@ impl AnythingApp {
                 }
             })
             .body(|body| {
-                body.rows(row_height, self.hits.len(), |mut row| {
+                body.rows(row_height, self.total, |mut row| {
                     let i = row.index();
-                    let hit = self.hits[i];
-                    let v = self.shown.volume(hit.vol);
-                    let e = *v.entry(hit.idx);
+                    // A row whose page has not arrived is a placeholder that asks for it: the list
+                    // stays scrollable at its full length while the page is being fetched.
+                    let Some(record) = self.row_at(i).map(|row| row.record.clone()) else {
+                        self.ask_page(i);
+                        for _ in 0..4 {
+                            row.col(|ui| {
+                                ui.add(egui::Label::new(RichText::new("…").size(theme::SMALL).color(p.ink3)));
+                            });
+                        }
+                        return;
+                    };
                     let is_selected = selected_row == Some(i);
                     row.set_selected(is_selected);
-                    let dim = e.attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0;
+                    let dim = record.attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0;
                     let name_color = if dim { p.ink3 } else { p.ink };
 
                     row.col(|ui| {
@@ -1436,13 +1548,13 @@ impl AnythingApp {
                             ui.painter().rect_filled(bar, CornerRadius::same(1), p.accent);
                         }
                         let (icon, _) = ui.allocate_exact_size(Vec2::new(16.0, row_height), egui::Sense::hover());
-                        theme::paint_icon(ui.painter(), icon, e.is_dir(), 16.0, &p);
+                        theme::paint_icon(ui.painter(), icon, record.is_dir, 16.0, &p);
                         ui.add_space(1.0);
-                        ui.add(egui::Label::new(RichText::new(v.name(hit.idx)).color(name_color)).truncate().selectable(false));
+                        ui.add(egui::Label::new(RichText::new(&record.name).color(name_color)).truncate().selectable(false));
                     });
                     row.col(|ui| {
                         ui.add(
-                            egui::Label::new(RichText::new(v.parent_path(hit.idx)).size(theme::SMALL).color(p.ink2))
+                            egui::Label::new(RichText::new(record.parent()).size(theme::SMALL).color(p.ink2))
                                 .truncate()
                                 .selectable(false),
                         );
@@ -1450,7 +1562,7 @@ impl AnythingApp {
                     row.col(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add(
-                                egui::Label::new(RichText::new(format_size(e.size)).monospace().size(theme::SMALL).color(p.ink2))
+                                egui::Label::new(RichText::new(format_size(record.size)).monospace().size(theme::SMALL).color(p.ink2))
                                     .selectable(false),
                             );
                         });
@@ -1458,7 +1570,7 @@ impl AnythingApp {
                     row.col(|ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format_filetime(e.mtime, tz_offset)).monospace().size(theme::SMALL).color(p.ink2),
+                                RichText::new(format_filetime(record.modified, tz_offset)).monospace().size(theme::SMALL).color(p.ink2),
                             )
                             .selectable(false),
                         );
@@ -1483,7 +1595,7 @@ impl AnythingApp {
                             (t.properties, RowAction::Properties),
                         ];
                         for (label, act) in items {
-                            if matches!(act, RowAction::EditInline | RowAction::EditExternal) && e.is_dir()
+                            if matches!(act, RowAction::EditInline | RowAction::EditExternal) && record.is_dir
                                 || matches!(act, RowAction::Properties) && !cfg!(windows)
                             {
                                 continue;
@@ -1525,7 +1637,7 @@ impl AnythingApp {
     fn empty_results(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
         let p = Palette::of_ui(ui);
-        let unindexed = self.index.volumes.is_empty();
+        let unindexed = self.volumes.is_empty();
         let (msg, hint) = if unindexed && self.indexer.is_busy() {
             (t.indexing_drives, None)
         } else if self.searching {
@@ -1556,7 +1668,7 @@ impl AnythingApp {
 fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let t = self.t();
         let p = Palette::of_ui(ui);
-        let Some(hit) = self.selected else {
+        let Some(entry) = self.selected.clone() else {
             ui.add_space(14.0);
             ui.vertical_centered(|ui| {
                 ui.add_space(20.0);
@@ -1565,17 +1677,24 @@ fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
             return;
         };
         self.load_preview();
-        let v = self.shown.volume(hit.vol);
-        let e = *v.entry(hit.idx);
-        let name = v.name(hit.idx).to_string();
-        let path = v.full_path(hit.idx);
-        let source = v.source;
+        let e = entry.record.clone();
+        let name = e.name.clone();
+        let path = e.path.clone();
+        // Which reader built the index of that drive: the status of the volume the row is on.
+        let source = self
+            .indexer
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&entry.volume)
+            .and_then(|s| s.source)
+            .unwrap_or(Source::Walk);
 
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let (icon, _) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
-            theme::paint_icon(ui.painter(), icon, e.is_dir(), 18.0, &p);
+            theme::paint_icon(ui.painter(), icon, e.is_dir, 18.0, &p);
             ui.add(egui::Label::new(RichText::new(&name).size(theme::HEADING).color(p.ink)).truncate().selectable(false));
         });
         ui.add(egui::Label::new(RichText::new(&path).size(theme::SMALL).color(p.ink2)).truncate().selectable(false))
@@ -1586,7 +1705,7 @@ fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
                 t.indexed_by,
                 &[
                     ("size", &format_size(e.size)),
-                    ("date", &format_filetime(e.mtime, self.tz_offset)),
+                    ("date", &format_filetime(e.modified, self.tz_offset)),
                     (
                         "source",
                         match source {
@@ -1636,7 +1755,7 @@ fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
             if ui.button(t.copy_path).clicked() {
                 action = Some(RowAction::CopyPath);
             }
-            if !e.is_dir() {
+            if !e.is_dir {
                 if !editing {
                     let resp = ui.add_enabled(can_edit, egui::Button::new(t.edit));
                     let resp = match &not_editable {
@@ -1735,7 +1854,7 @@ fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
             p.cancel_edit();
         }
         if reload {
-            self.request_preview(fs_path(&path), e.is_dir());
+            self.request_preview(fs_path(&path), e.is_dir);
         }
         if let Some(a) = action {
             self.run_action(a, ctx);
@@ -1789,9 +1908,9 @@ fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
             }
         }
         match pending {
-            Some(Pending::Select { lower_name, path }) => {
+            Some(Pending::Select { path }) => {
                 self.preview = None;
-                self.select_pending(&lower_name, &path);
+                self.select_pending(&path);
             }
             Some(Pending::Close) if closing => self.close_window(ctx),
             _ => {}
@@ -1974,7 +2093,9 @@ fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
             } else {
                 self.excluded.insert(letter);
                 self.indexer.remove(letter);
-                self.index = self.index.without_volume(letter);
+                let mut volumes = (*self.volumes).clone();
+                volumes.remove(letter);
+                self.volumes = Arc::new(volumes);
                 self.publish_index();
                 self.submit_search();
             }
@@ -2000,14 +2121,21 @@ fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         }
         if let Some(to) = move_index {
             // The setting is adopted at once; the copy itself may be hundreds of megabytes, so it
-            // runs on a worker thread and reports a failure through the usual status line.
+            // runs on a worker thread and reports a failure through the usual status line. The
+            // worker then hands back the new root, and the window reopens the indexes there.
             let from_dir = location::resolve(self.index_drive);
             let to_dir = location::root_for(to);
             self.index_drive = Some(to);
             if from_dir != to_dir {
                 let message = i18n::fill(self.t().index_moving, &[("path", &to_dir.display().to_string())]);
                 self.set_status(message);
-                let _ = self.shell_in_background(ctx, move || location::migrate(&from_dir, &to_dir).map(|_| ()));
+                let done = self.move_done.0.clone();
+                let reopened = to_dir.clone();
+                let _ = self.shell_in_background(ctx, move || {
+                    location::migrate(&from_dir, &to_dir)?;
+                    let _ = done.send(reopened);
+                    Ok(())
+                });
             }
         }
     }

@@ -383,3 +383,20 @@ before and after each phase:
   pages*. It is therefore an upper bound that only grows while the benchmark walks the whole
   index, and it is the number an "under 50 MB" claim must not be based on.
 
+**How the app uses it today.** The migration is finished: `indexer` writes a drive's documents into
+`<root>/<letter>/` and reports the `Arc<SearchEngine>`; the window keeps those engines in `Volumes`
+(cloned per search, so a rebuild never changes an answer mid-query) and `Pager` answers in pages of
+200 rows. Two consequences are worth stating because they are what was asked for:
+
+- **The row list is virtual.** `app` holds a `BTreeMap<usize, Arc<Vec<Row>>>` of the pages it has
+  asked for and nothing else; a query matching 16 M files costs one page, and its total is a number
+  in a response. The in-memory engine's `Vec<Hit>` of 16.7 M rows (268 MB at 16 B/row before the
+  arenas behind it) has no counterpart any more.
+- **Nothing is loaded at start.** `SearchEngine::open` memory-maps an existing index, so a start is a
+  page fault instead of reading a snapshot; the age that `max_age` compares against comes from the
+  index's own file times (`indexer::built_within`), so the old snapshot cache in
+  `%LOCALAPPDATA%\Anything\index` is gone.
+
+The in-memory engine is not deleted: `crate::index`/`crate::search` stay as the reference the tests
+run every query through (`tantivy_engine::tests` compares both engines' answers), and its dead-code
+lints are silenced at the top of each file rather than by gating the code out.

@@ -13,6 +13,7 @@
 
 use super::query::{Row, translate};
 use super::schema::{FileRecord, Fields, SCHEMA_VERSION, build_schema};
+#[cfg(test)]
 use super::writer::{BatchConfig, BatchWriter};
 use crate::index::SortKey;
 use crate::search::{Query, Sort};
@@ -105,6 +106,7 @@ impl BuildConfig {
 }
 
 /// What a query returned: how many documents match in total, and the records of one page of them.
+#[cfg(test)]
 pub struct Page {
     /// The size of the whole result set, which the status bar shows.
     pub total: usize,
@@ -114,7 +116,6 @@ pub struct Page {
 
 /// A drive's index.
 pub struct SearchEngine {
-    dir: PathBuf,
     index: Index,
     fields: Fields,
     reader: IndexReader,
@@ -134,7 +135,7 @@ impl SearchEngine {
     /// Opens an index directory that already holds an index of [`SCHEMA_VERSION`].
     fn open_existing(dir: PathBuf) -> tantivy::Result<SearchEngine> {
         let index = Index::open(MmapDirectory::open(&dir)?)?;
-        Self::finish(dir, index)
+        Self::finish(index)
     }
 
     /// Wipes `dir` and creates a new, empty index there.
@@ -144,35 +145,27 @@ impl SearchEngine {
         let (schema, _) = build_schema();
         let index = Index::create(MmapDirectory::open(&dir)?, schema, tantivy::IndexSettings::default())?;
         fs::write(dir.join(VERSION_FILE), SCHEMA_VERSION.to_string())?;
-        Self::finish(dir, index)
+        Self::finish(index)
     }
 
-    fn finish(dir: PathBuf, index: Index) -> tantivy::Result<SearchEngine> {
+    fn finish(index: Index) -> tantivy::Result<SearchEngine> {
         super::tokenizer::install(&index)?;
         let fields = Fields::from_schema(&index.schema())
             .ok_or_else(|| tantivy::TantivyError::SchemaError("the index has an unknown schema".into()))?;
         // OnCommitWithDelay: a commit made by the writer thread becomes visible to the UI without
         // a reload per keystroke, and the delay keeps a burst of commits from reloading repeatedly.
         let reader = index.reader_builder().reload_policy(ReloadPolicy::OnCommitWithDelay).try_into()?;
-        Ok(SearchEngine { dir, index, fields, reader })
-    }
-
-    /// The directory of this index.
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// The fields, for callers that build their own queries (tests, benchmarks).
-    pub fn fields(&self) -> &Fields {
-        &self.fields
+        Ok(SearchEngine { index, fields, reader })
     }
 
     /// The index itself, for callers that need Tantivy directly.
+    #[cfg(test)]
     pub fn index(&self) -> &Index {
         &self.index
     }
 
     /// Reads the index again: the searcher then sees every commit made so far.
+    #[cfg(test)]
     pub fn reload(&self) -> tantivy::Result<()> {
         self.reader.reload()
     }
@@ -216,6 +209,7 @@ impl SearchEngine {
     }
 
     /// A batching writer for incremental changes (see [`super::writer`]).
+    #[cfg(test)]
     pub fn writer(&self, config: BatchConfig) -> tantivy::Result<BatchWriter> {
         BatchWriter::spawn(&self.index, config)
     }
@@ -232,11 +226,30 @@ impl SearchEngine {
     /// document. That path decodes the candidates, decides each one and sorts the survivors by the
     /// key it read from the same document; the sorting reads nothing twice. It is bounded by the
     /// number of *matches*, which is what makes a broad substring the slow case (§6).
+    #[cfg(test)]
     pub fn search(&self, query: &Query, sort: Sort, limit: usize, offset: usize) -> tantivy::Result<Page> {
+        let (total, items) = self.ranked(query, sort, offset.saturating_add(limit))?;
+        let addresses = items.into_iter().skip(offset).take(limit).map(|(_, address)| address).collect();
+        let records = self.records_of(&self.reader.searcher(), addresses)?;
+        Ok(Page { total, records })
+    }
+
+    /// The first `limit` matches of `query` in `sort` order, as the address of each document and the
+    /// key it is ordered by — without decoding a single document.
+    ///
+    /// This is what a caller that has several volumes needs: the keys of two volumes can be
+    /// compared to interleave their results, and only the rows that end up on screen are decoded
+    /// (see [`super::volumes::Volumes::search`]). The total is of the whole result set, not of the
+    /// returned prefix.
+    ///
+    /// An exact query ranks through Tantivy's own collector. A query with a [`super::query::Verify`]
+    /// has to decide every candidate itself, so it reads the whole result set and keeps the first
+    /// `limit` of the survivors; that is the same bound [`SearchEngine::search`] has always had.
+    pub fn ranked(&self, query: &Query, sort: Sort, limit: usize) -> tantivy::Result<(usize, Vec<(Key, DocAddress)>)> {
         let plan = translate(query, &self.fields)?;
         let searcher = self.reader.searcher();
         match &plan.verify {
-            None => self.page_sorted(searcher, &*plan.query, sort, limit, offset),
+            None => self.ranked_exact(&searcher, &*plan.query, sort, limit),
             Some(verify) => {
                 let mut survivors = self.survivors(&searcher, &*plan.query, &**verify, sort)?;
                 // Stable, so rows with the same key keep the order the segments produced them in.
@@ -245,37 +258,49 @@ impl SearchEngine {
                     survivors.reverse();
                 }
                 let total = survivors.len();
-                let addresses = survivors.into_iter().skip(offset).take(limit).map(|(_, address)| address).collect();
-                let records = self.records_of(&searcher, addresses)?;
-                Ok(Page { total, records })
+                survivors.truncate(limit);
+                Ok((total, survivors))
             }
         }
     }
 
-    /// The fast path: rank the matches with Tantivy's own collectors and read one page of them.
-    fn page_sorted(&self, searcher: Searcher, query: &dyn TantivyQuery, sort: Sort, limit: usize, offset: usize) -> tantivy::Result<Page> {
+    /// The fast path of [`SearchEngine::ranked`]: Tantivy ranks and truncates, the keys come from
+    /// the same fast fields the sort reads.
+    fn ranked_exact(
+        &self,
+        searcher: &Searcher,
+        query: &dyn TantivyQuery,
+        sort: Sort,
+        limit: usize,
+    ) -> tantivy::Result<(usize, Vec<(Key, DocAddress)>)> {
         let order = if sort.descending { Order::Desc } else { Order::Asc };
-        let top = TopDocs::with_limit(limit.max(1)).and_offset(offset);
-        let (total, addresses): (usize, Vec<DocAddress>) = match sort.key {
+        let top = TopDocs::with_limit(limit.max(1));
+        match sort.key {
             SortKey::Name => {
                 let (count, page) = searcher.search(query, &(Count, top.order_by_string_fast_field("name_lower", order)))?;
-                (count, page.into_iter().map(|(_, address)| address).collect())
+                Ok((count, page.into_iter().map(|(name, address)| (Key::Text(name.unwrap_or_default()), address)).collect()))
             }
             SortKey::Path => {
                 let (count, page) = searcher.search(query, &(Count, top.order_by_string_fast_field("path_lower", order)))?;
-                (count, page.into_iter().map(|(_, address)| address).collect())
+                Ok((count, page.into_iter().map(|(path, address)| (Key::Text(path.unwrap_or_default()), address)).collect()))
             }
             SortKey::Size => {
                 let (count, page) = searcher.search(query, &(Count, top.order_by_u64_field("size", order)))?;
-                (count, page.into_iter().map(|(_, address)| address).collect())
+                // A document always carries both fast fields; a missing one sorts as zero rather
+                // than dropping the document from the result set.
+                Ok((count, page.into_iter().map(|(size, address)| (Key::Count(size.unwrap_or(0)), address)).collect()))
             }
             SortKey::Modified => {
                 let (count, page) = searcher.search(query, &(Count, top.order_by_fast_field::<i64>("modified", order)))?;
-                (count, page.into_iter().map(|(_, address)| address).collect())
+                Ok((count, page.into_iter().map(|(time, address)| (Key::Date(time.unwrap_or(0)), address)).collect()))
             }
-        };
-        let records = self.records_of(&searcher, addresses)?;
-        Ok(Page { total, records })
+        }
+    }
+
+    /// The record of one document, for a caller that has an address from [`SearchEngine::ranked`].
+    pub fn record(&self, address: DocAddress) -> tantivy::Result<FileRecord> {
+        let document: TantivyDocument = self.reader.searcher().doc(address)?;
+        self.record_of(&document, address)
     }
 
     /// The candidates that pass the checks, each with the key its place in the result depends on.
@@ -312,6 +337,7 @@ impl SearchEngine {
     }
 
     /// The records of `addresses`, read from the document store.
+    #[cfg(test)]
     fn records_of(&self, searcher: &Searcher, addresses: Vec<DocAddress>) -> tantivy::Result<Vec<FileRecord>> {
         let mut records = Vec::with_capacity(addresses.len());
         for address in addresses {
@@ -329,6 +355,7 @@ impl SearchEngine {
     }
 
     /// How many documents `query` matches, without ranking any of them.
+    #[cfg(test)]
     pub fn count(&self, query: &Query) -> tantivy::Result<usize> {
         let plan = translate(query, &self.fields)?;
         let searcher = self.reader.searcher();
@@ -342,8 +369,11 @@ impl SearchEngine {
 }
 
 /// The sort key of a scanned row, in one type so the four columns can share one `sort`.
+///
+/// Also what [`super::volumes::Volumes`] compares to interleave two volumes' results: one search
+/// orders by one column, so a list is either all names, all sizes or all dates.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Key {
+pub enum Key {
     /// A name or a path, lowercased.
     Text(String),
     /// A size in bytes.
