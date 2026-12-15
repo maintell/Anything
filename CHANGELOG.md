@@ -22,7 +22,7 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 
 - A new look, built from one palette per theme instead of the toolkit's defaults: light on a light
-  Windows and dark on a dark one, a hairline and a surface where the toolkit drew a box, one accent
+  desktop and dark on a dark one, a hairline and a surface where the toolkit drew a box, one accent
   colour (Anything's orange) for what is selected, a search field that takes a focus ring, 30 px
   result rows that are told apart by the pointer rather than by zebra stripes, sizes and dates in
   tabular figures, and a preview pane with a title, an accent **Open** button and its content on a

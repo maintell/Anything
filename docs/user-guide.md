@@ -51,7 +51,7 @@ indexing, the quick search bar, the notification area icon and Properties are no
 
 ## Appearance
 
-Anything follows Windows: it is light on a light Windows and dark on a dark one, and switches when
+Anything follows the system: it is light on a light desktop and dark on a dark one, and switches when
 the system does. Text is drawn with the system's own interface and monospaced fonts (Segoe UI and
 Consolas on Windows, the equivalents on macOS and Linux), with a font for Chinese, Japanese and
 Korean names behind them, so a file name in any of those scripts draws in any interface language.
