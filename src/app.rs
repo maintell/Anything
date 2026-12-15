@@ -1332,15 +1332,26 @@ impl AnythingApp {
         let selected_row = self.selected_row;
         let tz_offset = self.tz_offset;
 
+        // The two text columns take what is left after the fixed ones, so that the size and date
+        // columns stay on screen in a narrow window instead of behind a horizontal scroll.
+        let width = ui.available_width().max(260.0);
+        let (size_width, date_width) = (84.0, 140.0);
+        let rest = (width - size_width - date_width).max(190.0);
+        let name = rest * 0.38;
+        let path = rest * 0.62;
+
         let mut table = TableBuilder::new(ui)
+            // Resized columns are remembered per window width: a width the user chose on a wide
+            // window would otherwise push the size and date columns out of a narrow one.
+            .id_salt(("results", (width / 40.0) as i32))
             .striped(false)
             .resizable(true)
             .sense(egui::Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::initial(280.0).at_least(120.0).clip(true))
-            .column(Column::initial(420.0).at_least(80.0).clip(true))
-            .column(Column::initial(90.0).at_least(64.0))
-            .column(Column::remainder().at_least(140.0))
+            .column(Column::initial(name).at_least(110.0).clip(true))
+            .column(Column::initial(path).at_least(80.0).clip(true))
+            .column(Column::initial(size_width).at_least(64.0))
+            .column(Column::remainder().at_least(110.0))
             .min_scrolled_height(0.0);
         if self.scroll_to_selected {
             if let Some(row) = self.selected_row {
